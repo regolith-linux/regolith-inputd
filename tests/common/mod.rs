@@ -42,8 +42,13 @@ const INPUTS: &str = r#"[
                 "scroll_method": "two_finger", "dwt": "enabled"}}
 ]"#;
 
-/// What sway reports for the outputs: a laptop's panel.
-const OUTPUTS: &str = r#"[{"name": "eDP-1", "active": true, "power": true}]"#;
+/// What sway reports for the outputs: a laptop's panel, with the fields a
+/// typed (swayipc) reading requires.
+const OUTPUTS: &str = r#"[{"id": 3, "name": "eDP-1", "make": "BOE", "model": "0x0BCA",
+  "serial": "Unknown", "active": true, "dpms": true, "power": true, "primary": false,
+  "scale": 1.0, "transform": "normal", "current_workspace": "1",
+  "current_mode": {"width": 1920, "height": 1080, "refresh": 60000},
+  "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}}]"#;
 
 /// A minimal sway IPC server that records every command it is asked to run.
 ///

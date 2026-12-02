@@ -2,10 +2,12 @@ mod cursor;
 mod input_method;
 mod input_sources;
 mod keyboard;
+mod libwacom;
 mod mouse;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;
+mod tablet;
 mod touchpad;
 mod touchscreen;
 mod trackball;
@@ -29,6 +31,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 use swayipc::{Connection as SwayConnection, Input, TickEvent};
+use tablet::TabletHandler;
 use touchpad::TouchpadHandler;
 use touchscreen::TouchscreenHandler;
 use trackball::TrackballHandler;
@@ -46,6 +49,9 @@ type HandlerList = SharedRef<Vec<Box<dyn InputHandler + Send>>>;
 pub struct SettingsManager {
     handlers: HandlerList,
     touchscreens: Option<Arc<TouchscreenHandler>>,
+    /// Tablets have per-device settings and follow devices and outputs, so
+    /// they are handled apart from the per-schema handlers above.
+    tablets: Option<TabletHandler>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -83,9 +89,14 @@ impl SettingsManager {
             Some(shortcuts) => handlers.push(Box::new(shortcuts)),
             None => warn!("Media keys schema not found, keyboard shortcuts are not mirrored"),
         }
+        let tablets = TabletHandler::new();
+        if tablets.is_none() {
+            warn!("Tablet settings schema not found, tablet settings are not mirrored");
+        }
         SettingsManager {
             handlers: Arc::new(Mutex::new(handlers)),
             touchscreens,
+            tablets,
         }
     }
 
@@ -101,10 +112,16 @@ impl SettingsManager {
                 error!("Failed to map touchscreens: {e}");
             }
         }
+        if let Some(tablets) = &self.tablets {
+            if let Err(e) = tablets.apply_all(false) {
+                error!("Failed to apply tablet settings: {e}");
+            }
+        }
 
         let handlers_sref = self.handlers.clone();
         let touchscreens = self.touchscreens.clone();
-        thread::spawn(move || Self::monitor_swayinput_events(handlers_sref, touchscreens));
+        let tablets = self.tablets.clone();
+        thread::spawn(move || Self::monitor_swayinput_events(handlers_sref, touchscreens, tablets));
         Ok(())
     }
 
@@ -132,6 +149,7 @@ impl SettingsManager {
     fn monitor_swayinput_events(
         mut handlers_sref: HandlerList,
         touchscreens: Option<Arc<TouchscreenHandler>>,
+        tablets: Option<TabletHandler>,
     ) {
         let mut event_stream =
             utils::retry_action(utils::subscribe_events, 5, Duration::from_millis(500));
@@ -152,13 +170,24 @@ impl SettingsManager {
                     if change == "added" {
                         Self::device_added(&handlers_sref, touchscreens.as_deref(), &input);
                     }
-                    if !unsafe { ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) } {
-                        continue;
-                    }
                     // swayipc's typed `Input` requires vendor/product ids.
                     let Ok(input) = serde_json::from_value::<Input>(input) else {
                         continue;
                     };
+                    // Tablets react to devices being plugged in and out,
+                    // never to the configuration changes their own commands
+                    // cause, so they skip the guard below.
+                    if tablet::is_tablet(&input) {
+                        if let Some(Err(e)) =
+                            tablets.as_ref().map(|t| t.input_changed(&change, &input))
+                        {
+                            warn!("Failed to apply tablet settings: {e}");
+                        }
+                        continue;
+                    }
+                    if !unsafe { ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) } {
+                        continue;
+                    }
                     if let Err(e) = utils::sync_input_gsettings(&mut handlers_sref, &input) {
                         debug!("{e}");
                     }
@@ -166,6 +195,9 @@ impl SettingsManager {
                 Ok(SwayEvent::Output) => {
                     if let Some(Err(e)) = touchscreens.as_ref().map(|t| t.outputs_changed()) {
                         error!("Failed to remap touchscreens after an output change: {e}");
+                    }
+                    if let Some(Err(e)) = tablets.as_ref().map(|t| t.outputs_changed()) {
+                        warn!("Failed to update tablet mappings: {e}");
                     }
                 }
                 Ok(SwayEvent::Tick(TickEvent {
@@ -206,6 +238,9 @@ impl SettingsManager {
                             drop(handlers_lock);
                             if let Some(Err(e)) = touchscreens.as_ref().map(|t| t.reload()) {
                                 error!("Failed to re-map touchscreens: {e}");
+                            }
+                            if let Some(Err(e)) = tablets.as_ref().map(|t| t.apply_all(true)) {
+                                warn!("Failed to re-apply tablet settings: {e}");
                             }
                         }
                         Err(e) => debug!("Invalid Payload Recieved: {e}"),
