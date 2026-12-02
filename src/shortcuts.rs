@@ -110,10 +110,10 @@ const BUILTIN_SHORTCUTS: [Builtin; 21] = [
 /// A sway key binding: a `+`-separated combo, optionally on key release or
 /// also while the screen is locked.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Binding {
-    combo: String,
-    release: bool,
-    locked: bool,
+pub(crate) struct Binding {
+    pub(crate) combo: String,
+    pub(crate) release: bool,
+    pub(crate) locked: bool,
 }
 
 impl fmt::Display for Binding {
@@ -133,7 +133,7 @@ impl fmt::Display for Binding {
 ///
 /// Returns `None` for an empty or malformed accelerator: no key, an unknown
 /// modifier, or whitespace anywhere.
-fn parse_accelerator(accelerator: &str) -> Option<Binding> {
+pub(crate) fn parse_accelerator(accelerator: &str) -> Option<Binding> {
     if accelerator.chars().any(char::is_whitespace) {
         return None;
     }
@@ -148,11 +148,13 @@ fn parse_accelerator(accelerator: &str) -> Option<Binding> {
                 release = true;
                 None
             }
-            "primary" | "control" => Some("Control"),
-            "shift" => Some("Shift"),
-            "alt" | "meta" => Some("Mod1"),
-            "super" => Some("Mod4"),
-            "hyper" => Some("Mod3"),
+            "primary" | "control" | "ctrl" | "ctl" => Some("Control"),
+            "shift" | "shft" => Some("Shift"),
+            "alt" | "meta" | "mod1" => Some("Mod1"),
+            "mod2" => Some("Mod2"),
+            "super" | "mod4" => Some("Mod4"),
+            "hyper" | "mod3" => Some("Mod3"),
+            "mod5" => Some("Mod5"),
             _ => return None,
         };
         if let Some(modifier) = modifier.filter(|m| !combo.contains(m)) {
@@ -473,6 +475,15 @@ mod tests {
         assert_eq!(binding("<Meta><Alt>t").as_deref(), Some("Mod1+t"));
         assert_eq!(binding("<super>Delete").as_deref(), Some("Mod4+Delete"));
         assert_eq!(binding("F12").as_deref(), Some("F12"));
+    }
+
+    #[test]
+    fn accepts_gtk_modifier_aliases() {
+        assert_eq!(binding("<Ctrl>t").as_deref(), Some("Control+t"));
+        assert_eq!(binding("<Ctl><Shft>t").as_deref(), Some("Control+Shift+t"));
+        assert_eq!(binding("<Mod1><Mod4>t").as_deref(), Some("Mod1+Mod4+t"));
+        assert_eq!(binding("<Mod5>t").as_deref(), Some("Mod5+t"));
+        assert_eq!(binding("<Primary><Ctrl>t").as_deref(), Some("Control+t"));
     }
 
     #[test]
