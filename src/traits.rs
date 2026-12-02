@@ -51,6 +51,13 @@ pub trait InputHandler {
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>>;
     fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>>;
 
+    /// Called after sway has reloaded its configuration, however the reload
+    /// was asked for. Nothing to do for most handlers: the session's reload
+    /// notifications re-apply everything.
+    fn sway_reloaded(&mut self) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
     /// Configure a device sway has just reported as added (its GET_INPUTS
     /// object). Settings sway applies by device type reach new devices on
     /// their own; handlers that configure devices one by one override this.

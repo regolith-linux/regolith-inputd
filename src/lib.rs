@@ -6,6 +6,7 @@ mod mouse;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;
+mod sway_config;
 mod touchpad;
 mod touchscreen;
 mod trackball;
@@ -105,7 +106,28 @@ impl SettingsManager {
         let handlers_sref = self.handlers.clone();
         let touchscreens = self.touchscreens.clone();
         thread::spawn(move || Self::monitor_swayinput_events(handlers_sref, touchscreens));
+        let handlers_sref = self.handlers.clone();
+        thread::spawn(move || Self::monitor_sway_reloads(handlers_sref));
         Ok(())
+    }
+
+    /// Lets the handlers follow every reload of sway's configuration,
+    /// including a plain `swaymsg reload` that no reload notification
+    /// announces.
+    fn monitor_sway_reloads(handlers_sref: HandlerList) {
+        let result = utils::follow_sway_reloads(|| {
+            let mut handlers_lock = handlers_sref
+                .lock()
+                .expect("Acquired lock for handlers_sref");
+            for handle in handlers_lock.iter_mut() {
+                if let Err(e) = handle.sway_reloaded() {
+                    error!("Failed to follow sway's reload: {e}");
+                }
+            }
+        });
+        if let Err(e) = result {
+            error!("Stopped following sway's reloads: {e}");
+        }
     }
 
     /// Configure a device sway reports as added, in every handler that

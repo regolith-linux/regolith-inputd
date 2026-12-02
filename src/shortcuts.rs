@@ -5,12 +5,20 @@
 //! component, so this handler installs an equivalent `bindsym ... exec` for
 //! every custom shortcut and for the built-in launcher and system keys that
 //! have a sensible command under sway.
+//!
+//! As in the X11 session, a shortcut never takes a combination from the
+//! session's own key bindings: sway keeps only the latest of two bindings for
+//! the same combination, so a shortcut on a combination that sway's
+//! configuration binds in the default mode is left unbound. The configuration
+//! is read when the daemon starts and again after every sway reload, from
+//! what sway loaded.
 
+use crate::sway_config::{self, BindingId};
 use crate::traits::InputHandler;
 use gio::{prelude::*, Settings, SettingsSchemaSource};
 use glib::SignalHandlerId;
 use log::{debug, info, warn};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -249,15 +257,74 @@ impl Drop for CustomEntry {
     }
 }
 
+/// A shortcut that asks for a binding.
+struct Shortcut {
+    /// What the shortcut is, whatever it is called: the built-in key, or
+    /// the custom shortcut's settings path.
+    id: String,
+    /// How the log names the shortcut, with its current name.
+    name: String,
+    /// The accelerator as Settings stores it.
+    accelerator: String,
+    /// The `exec` argument.
+    command: String,
+}
+
 struct ShortcutsState {
     sway_connection: SwayConnection,
     /// Watched custom shortcut entries, keyed by settings path.
     custom_entries: BTreeMap<String, CustomEntry>,
     /// Bindings this daemon has installed in sway, with their exec argument.
     installed: BTreeMap<Binding, String>,
+    /// The default-mode bindings of the configuration sway has loaded.
+    config_bindings: BTreeSet<BindingId>,
+    /// The shortcuts currently left unbound, by their `id`, with their
+    /// binding: each is reported once, and renaming a shortcut does not
+    /// report it again.
+    reported: BTreeSet<(String, Binding)>,
 }
 
 impl ShortcutsState {
+    /// Reads the bindings of the configuration sway has loaded. If sway's
+    /// configuration cannot be read, the bindings read last are kept.
+    fn read_config_bindings(&mut self) {
+        match sway_config::loaded_bindings(&mut self.sway_connection) {
+            Ok(bindings) => self.config_bindings = bindings,
+            Err(e) => warn!("Cannot read the bindings of sway's configuration: {e}"),
+        }
+    }
+
+    /// The wanted bindings whose combination sway's configuration does not
+    /// bind, with their exec argument. Binding the others would displace the
+    /// configuration's own binding, so they are left out, and each shortcut
+    /// asking for one is reported once, even when several ask for the same
+    /// combination. Of several shortcuts on one free binding, the last wins,
+    /// as it does in sway.
+    fn free_bindings(&mut self, wanted: Vec<(Binding, Shortcut)>) -> BTreeMap<Binding, String> {
+        let mut free = BTreeMap::new();
+        let mut unbound = BTreeSet::new();
+        for (binding, shortcut) in wanted {
+            let taken = BindingId::new(&binding.combo, binding.release, binding.locked)
+                .is_some_and(|id| self.config_bindings.contains(&id));
+            if !taken {
+                free.insert(binding, shortcut.command);
+                continue;
+            }
+            let conflict = (shortcut.id, binding);
+            if !self.reported.contains(&conflict) && !unbound.contains(&conflict) {
+                warn!(
+                    "Not binding {} to {:?}: sway's configuration already binds {}",
+                    shortcut.name, shortcut.accelerator, conflict.1
+                );
+            }
+            unbound.insert(conflict);
+        }
+        // A conflict that has gone away is forgotten, so that it is reported
+        // again if it comes back.
+        self.reported = unbound;
+        free
+    }
+
     fn run_command(&mut self, command: String) -> Result<(), Box<dyn Error>> {
         debug!("Executing command: {command}");
         for outcome in self.sway_connection.run_command(&command)? {
@@ -330,6 +397,8 @@ impl ShortcutsHandler {
                 sway_connection: SwayConnection::new().unwrap(),
                 custom_entries: BTreeMap::new(),
                 installed: BTreeMap::new(),
+                config_bindings: BTreeSet::new(),
+                reported: BTreeSet::new(),
             }),
         })
     }
@@ -338,12 +407,18 @@ impl ShortcutsHandler {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Re-reads every shortcut and updates sway's bindings to match.
+    /// Re-reads every shortcut and updates sway's bindings to match. With
+    /// `reinstall`, as at startup and after a sway reload, sway's
+    /// configuration is read again as well.
     fn refresh(&self, reinstall: bool) -> Result<(), Box<dyn Error>> {
         let mut state = self.lock_state();
+        if reinstall {
+            state.read_config_bindings();
+        }
         self.watch_custom_entries(&mut state);
         let wanted = self.wanted_bindings(&state);
-        state.install(wanted, reinstall)
+        let free = state.free_bindings(wanted);
+        state.install(free, reinstall)
     }
 
     /// Starts watching entries newly added to `custom-keybindings` and stops
@@ -382,10 +457,10 @@ impl ShortcutsHandler {
         }
     }
 
-    /// Every binding that should currently be installed, with the exec
-    /// argument it runs.
-    fn wanted_bindings(&self, state: &ShortcutsState) -> BTreeMap<Binding, String> {
-        let mut wanted = BTreeMap::new();
+    /// Every binding the shortcuts ask for, with the shortcut asking, in the
+    /// order they are installed: built-in shortcuts first, then custom ones.
+    fn wanted_bindings(&self, state: &ShortcutsState) -> Vec<(Binding, Shortcut)> {
+        let mut wanted = Vec::new();
         for &Builtin {
             key,
             command,
@@ -396,7 +471,13 @@ impl ShortcutsHandler {
             for accelerator in accelerators.iter().filter(|a| !a.is_empty()) {
                 match parse_accelerator(accelerator) {
                     Some(binding) => {
-                        wanted.insert(Binding { locked, ..binding }, command.to_string());
+                        let shortcut = Shortcut {
+                            id: key.to_string(),
+                            name: format!("built-in shortcut {key}"),
+                            accelerator: accelerator.clone(),
+                            command: command.to_string(),
+                        };
+                        wanted.push((Binding { locked, ..binding }, shortcut));
                     }
                     None => warn!("Ignoring invalid accelerator {accelerator:?} for {key}"),
                 }
@@ -410,7 +491,14 @@ impl ShortcutsHandler {
             }
             match (parse_accelerator(&accelerator), quote_command(&command)) {
                 (Some(binding), Some(command)) => {
-                    wanted.insert(binding, command);
+                    let name: String = entry.settings.get("name");
+                    let shortcut = Shortcut {
+                        id: path.clone(),
+                        name: format!("custom shortcut {name:?} ({path})"),
+                        accelerator,
+                        command,
+                    };
+                    wanted.push((binding, shortcut));
                 }
                 (None, _) => warn!("Ignoring invalid accelerator {accelerator:?} for {path}"),
                 (_, None) => warn!("Ignoring command {command:?} for {path}: sway cannot run it"),
@@ -444,6 +532,10 @@ impl InputHandler for ShortcutsHandler {
         Ok(())
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
+        self.refresh(true)
+    }
+    fn sway_reloaded(&mut self) -> Result<(), Box<dyn Error>> {
+        info!("sway reloaded its configuration, reading it again");
         self.refresh(true)
     }
     fn sync_gsettings(&mut self, _: &swayipc::Input) -> Result<(), Box<dyn Error>> {

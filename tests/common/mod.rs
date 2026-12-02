@@ -19,8 +19,11 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_VERSION: u32 = 7;
+const GET_CONFIG: u32 = 9;
 const SEND_TICK: u32 = 10;
 const GET_INPUTS: u32 = 100;
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
 const WINDOW_EVENT: u32 = 0x8000_0003;
 const TICK_EVENT: u32 = 0x8000_0007;
@@ -67,6 +70,8 @@ struct State {
     tree_requests: usize,
     /// How many times a client asked for the outputs.
     output_requests: usize,
+    /// The main configuration file sway has loaded, and its text as loaded.
+    config: (PathBuf, String),
 }
 
 impl State {
@@ -146,6 +151,7 @@ impl FakeSway {
             subscribers: Vec::new(),
             tree_requests: 0,
             output_requests: 0,
+            config: Default::default(),
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -282,6 +288,44 @@ impl FakeSway {
         }
     }
 
+    /// Load `path` as sway's main configuration file, as sway does at
+    /// startup: GET_VERSION reports it as loaded, GET_CONFIG sends its text.
+    pub fn load_config(&self, path: &Path) {
+        let text = fs::read_to_string(path).unwrap();
+        self.state.lock().unwrap().config = (path.to_path_buf(), text);
+    }
+
+    /// Reload the configuration, as `swaymsg reload` does: read the main
+    /// file again and send the workspace event sway sends for a reload.
+    pub fn reload(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.config.1 = fs::read_to_string(&state.config.0).unwrap();
+        let event = r#"{"change": "reload", "old": null, "current": null}"#;
+        state.emit(WORKSPACE_EVENT, "workspace", event);
+    }
+
+    /// Wait until a client has subscribed to sway's `event` events.
+    pub fn wait_for_subscription(&self, event: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let subscribed = self
+                .state
+                .lock()
+                .unwrap()
+                .subscribers
+                .iter()
+                .any(|(_, events)| events.iter().any(|e| e == event));
+            if subscribed {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no client subscribed to {event} events"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Wait until a client has asked for the tree.
     pub fn wait_for_get_tree(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -381,6 +425,12 @@ fn serve(
                 "[]".to_string()
             }
             GET_INPUTS => state.inputs.to_string(),
+            GET_VERSION => json!({
+                "major": 1, "minor": 11, "patch": 0, "human_readable": "1.11",
+                "loaded_config_file_name": state.config.0,
+            })
+            .to_string(),
+            GET_CONFIG => json!({"config": state.config.1}).to_string(),
             GET_OUTPUTS => {
                 state.output_requests += 1;
                 state.outputs.to_string()
@@ -516,14 +566,14 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, None)
+        Daemon::spawn(name, keyfile, inputs, outputs, None, None, None, &[])
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
     /// `PATH` and a private bus for them, so that the session's own IBus,
     /// if any, is left alone.
     pub fn start_with_ibus(name: &str, keyfile: &str, ibus: Ibus) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, INPUTS, OUTPUTS, Some(ibus), None, None)
+        Daemon::spawn(name, keyfile, INPUTS, OUTPUTS, Some(ibus), None, None, &[])
     }
 
     /// Like `start_with_inputs`, with the daemon on the session bus `bus`
@@ -543,9 +593,29 @@ impl Daemon {
             None,
             Some(bus),
             Some(xkb_rules),
+            &[],
         )
     }
 
+    /// Like `start`, with sway having loaded `config`: files, by path
+    /// relative to the configuration directory, with their text. The main
+    /// file is `config`.
+    pub fn start_with_config(
+        name: &str,
+        keyfile: &str,
+        config: &[(&str, &str)],
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn(name, keyfile, INPUTS, OUTPUTS, None, None, None, config)
+    }
+
+    /// Write `text` to the sway configuration file `file`, relative to the
+    /// configuration directory; sway reads it at its next reload.
+    pub fn write_sway_config(&self, file: &str, text: &str) {
+        write_sway_config(&self.dir, file, text);
+    }
+
+    // One argument per way a test can set the daemon up.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         keyfile: &str,
@@ -554,6 +624,7 @@ impl Daemon {
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         xkb_rules: Option<&str>,
+        config: &[(&str, &str)],
     ) -> (FakeSway, Daemon) {
         let dir = std::env::temp_dir().join(format!("inputd-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -575,6 +646,12 @@ impl Daemon {
 
         let socket = dir.join("sway.sock");
         let sway = FakeSway::start(&socket, inputs, outputs);
+        if !config.is_empty() {
+            for (file, text) in config {
+                write_sway_config(&dir, file, text);
+            }
+            sway.load_config(&dir.join("sway/config"));
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
@@ -834,6 +911,14 @@ fn fake_ibus(
         // daemon stops only panels on its own display.
         .env("WAYLAND_DISPLAY", wayland_display);
     bus
+}
+
+/// Write a sway configuration file of a test, relative to its configuration
+/// directory, `sway` in the test's directory.
+fn write_sway_config(dir: &Path, file: &str, text: &str) {
+    let path = dir.join("sway").join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
 }
 
 /// The Wayland display a test's daemon is told it runs on. No such display
