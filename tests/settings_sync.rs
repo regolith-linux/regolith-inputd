@@ -22,9 +22,12 @@ fn touchpad_settings_are_applied_at_startup_and_on_change() {
         commands.contains(&"input type:touchpad tap disabled".to_string()),
         "sway got {commands:?}"
     );
+    // The keymap is the source switcher's: it loads it once it follows
+    // sway's events, which can be after the handlers subscribed.
     assert!(
-        commands.contains(&"input type:keyboard xkb_layout 'us'".to_string()),
-        "sway got {commands:?}"
+        sway.wait_for_command(0, "input type:keyboard xkb_layout 'us'"),
+        "sway got {:?}",
+        sway.commands()
     );
 
     assert_eq!(

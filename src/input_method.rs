@@ -56,8 +56,9 @@
 //! 1.5.35). An IBus the user starts themselves is not affected by the
 //! setting.
 
-use crate::input_sources::{ibus_engines, EffectiveSource};
+use crate::input_sources::{self, ibus_engines, EffectiveSource, EngineDesc};
 use crate::utils;
+use crate::xkb_rules::XkbRules;
 use gio::{
     BusType, Cancellable, DBusCallFlags, DBusConnection, DBusConnectionFlags, DBusSignalFlags,
 };
@@ -266,8 +267,14 @@ struct Supervisor {
     shared: Arc<Shared>,
     /// The engine of each counted source; `None` until the sources are known.
     engines: Option<Vec<String>>,
-    /// The keyboard's active layout index in sway.
-    active_layout: Option<usize>,
+    /// The counted sources, with the group and the index in it of each.
+    sources: Option<Vec<EffectiveSource>>,
+    /// The counted source the keyboard is on, as its index in the list.
+    active_source: Option<usize>,
+    /// The XKB rules the keymaps' layout names are read from.
+    rules: XkbRules,
+    /// The locale's layout, kept in every keymap.
+    locale: (String, String),
     /// The `ibus-daemon` this supervisor started.
     daemon: Option<Started>,
     /// The connection to the running `ibus-daemon`, whoever started it.
@@ -300,10 +307,15 @@ struct Supervisor {
 impl Supervisor {
     fn new(shared: Arc<Shared>) -> Supervisor {
         let now = Instant::now();
+        let rules = XkbRules::load();
+        let locale = input_sources::locale_layout(&rules);
         Supervisor {
             shared,
             engines: None,
-            active_layout: None,
+            sources: None,
+            active_source: None,
+            rules,
+            locale,
             daemon: None,
             bus: None,
             selected: None,
@@ -389,13 +401,17 @@ impl Supervisor {
         }
         if let Some(sources) = &sources {
             self.engines = Some(engines_for(sources));
+            self.sources = Some(sources.clone());
         }
         if sources.is_some() || keyboards_changed {
-            let count = self.engines.as_ref().map_or(0, Vec::len);
             match utils::get_inputs_json() {
                 Ok(inputs) => {
-                    if let Some(index) = active_layout(&inputs, count) {
-                        self.active_layout = Some(index);
+                    if let Some(sources) = &self.sources {
+                        if let Some(index) =
+                            active_source(&inputs, sources, &self.locale, &self.rules)
+                        {
+                            self.active_source = Some(index);
+                        }
                     }
                 }
                 Err(e) => warn!("Cannot read sway's keyboards: {e}"),
@@ -407,7 +423,7 @@ impl Supervisor {
     fn wanted_engine(&self) -> Option<&str> {
         let engines = self.engines.as_ref()?;
         let engine = self
-            .active_layout
+            .active_source
             .and_then(|index| engines.get(index))
             .or_else(|| engines.first());
         Some(engine.map_or(DEFAULT_ENGINE, String::as_str))
@@ -942,25 +958,29 @@ fn engines_for(sources: &[EffectiveSource]) -> Vec<String> {
 
 /// IBus's XKB engine for a layout and variant: the first by name of the
 /// installed `xkb:` engines with that layout and variant.
-fn xkb_engine(
-    installed: &HashMap<String, (String, String)>,
-    layout: &str,
-    variant: &str,
-) -> String {
+fn xkb_engine(installed: &HashMap<String, EngineDesc>, layout: &str, variant: &str) -> String {
     installed
         .iter()
-        .filter(|(name, (l, v))| name.starts_with("xkb:") && l == layout && v == variant)
+        .filter(|(name, d)| name.starts_with("xkb:") && d.layout == layout && d.variant == variant)
         .map(|(name, _)| name)
         .min()
         .cloned()
         .unwrap_or_else(|| String::from(DEFAULT_ENGINE))
 }
 
-/// The keyboard's active layout index: that of the first keyboard with one
-/// layout per counted source, else that of the first keyboard. Virtual
-/// keyboards (the input method's own, a remote desktop's) take their state
-/// from the program driving them, so they count only when nothing else does.
-fn active_layout(inputs: &[Value], count: usize) -> Option<usize> {
+/// The source in use: the counted source at the keyboard's active layout
+/// index, in the group whose keymap the keyboard has. Virtual keyboards
+/// (the input method's own, a remote desktop's) take their state from the
+/// program driving them, so they count only when nothing else does. A
+/// keyboard on the locale layout's slot (which is no source), and one with
+/// a keymap that is no group's, change nothing: `None` keeps the previous
+/// source.
+fn active_source(
+    inputs: &[Value],
+    sources: &[EffectiveSource],
+    locale: &(String, String),
+    rules: &XkbRules,
+) -> Option<usize> {
     let (virtual_keyboards, keyboards): (Vec<&Value>, Vec<&Value>) = inputs
         .iter()
         .filter(|i| i["type"] == "keyboard" && i["xkb_active_layout_index"].is_u64())
@@ -969,15 +989,23 @@ fn active_layout(inputs: &[Value], count: usize) -> Option<usize> {
                 .as_str()
                 .is_some_and(|id| id.contains("virtual_keyboard"))
         });
-    let layouts = |i: &&&Value| i["xkb_layout_names"].as_array().map_or(0, Vec::len);
-    let keyboard = keyboards
-        .iter()
-        .find(|i| layouts(i) == count.max(1))
-        .or_else(|| keyboards.first())
-        .or_else(|| virtual_keyboards.first())?;
-    keyboard["xkb_active_layout_index"]
-        .as_u64()
-        .map(|index| index as usize)
+    let groups = input_sources::groups(sources);
+    for keyboard in keyboards.iter().chain(virtual_keyboards.iter()) {
+        let Some(names) = keyboard["xkb_layout_names"].as_array() else {
+            continue;
+        };
+        let names: Vec<String> = names
+            .iter()
+            .filter_map(|name| name.as_str().map(String::from))
+            .collect();
+        for (group, members) in groups.iter().enumerate() {
+            if input_sources::group_layout_names(sources, group, locale, rules) == names {
+                let index = keyboard["xkb_active_layout_index"].as_u64()? as usize;
+                return members.get(index).copied();
+            }
+        }
+    }
+    None
 }
 
 /// Tell the supervisor whenever a keyboard or an output changes: sway sends
@@ -1022,7 +1050,9 @@ fn follow_sway_events(shared: &Shared) -> Fallible<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_layout, is_true, on_display, runs_own_panel, xkb_engine, DEFAULT_ENGINE};
+    use super::{active_source, is_true, on_display, runs_own_panel, xkb_engine, DEFAULT_ENGINE};
+    use crate::input_sources::EffectiveSource;
+    use crate::xkb_rules::XkbRules;
     use serde_json::json;
     use std::collections::HashMap;
     use std::ffi::OsStr;
@@ -1081,18 +1111,30 @@ mod tests {
         assert!(!is_true("1"));
     }
 
+    fn desc(layout: &str, variant: &str) -> crate::input_sources::EngineDesc {
+        crate::input_sources::EngineDesc {
+            layout: layout.into(),
+            variant: variant.into(),
+            label: crate::input_sources::EngineLabel {
+                symbol: "".into(),
+                language: "".into(),
+                longname: "".into(),
+            },
+        }
+    }
+
     #[test]
     fn xkb_sources_select_the_xkb_engine_of_their_layout() {
-        let installed: HashMap<String, (String, String)> = [
-            ("xkb:us::eng", "us", ""),
-            ("xkb:us:intl:eng", "us", "intl"),
-            ("xkb:us:altgr-intl:fra", "us", "altgr-intl"),
-            ("xkb:us:altgr-intl:eng", "us", "altgr-intl"),
-            ("anthy", "jp", ""),
-            ("xkb:jp::jpn", "jp", ""),
+        let installed: HashMap<String, crate::input_sources::EngineDesc> = [
+            ("xkb:us::eng", desc("us", "")),
+            ("xkb:us:intl:eng", desc("us", "intl")),
+            ("xkb:us:altgr-intl:fra", desc("us", "altgr-intl")),
+            ("xkb:us:altgr-intl:eng", desc("us", "altgr-intl")),
+            ("anthy", desc("jp", "")),
+            ("xkb:jp::jpn", desc("jp", "")),
         ]
         .into_iter()
-        .map(|(n, l, v)| (n.to_string(), (l.to_string(), v.to_string())))
+        .map(|(n, d)| (n.to_string(), d))
         .collect();
         assert_eq!(xkb_engine(&installed, "us", "intl"), "xkb:us:intl:eng");
         assert_eq!(
@@ -1103,21 +1145,74 @@ mod tests {
         assert_eq!(xkb_engine(&installed, "xx", ""), DEFAULT_ENGINE);
     }
 
+    fn source(position: u32, layout: &str, group: usize, group_index: usize) -> EffectiveSource {
+        EffectiveSource {
+            source: ("xkb".into(), layout.into()),
+            position,
+            layout: layout.into(),
+            variant: "".into(),
+            engine: None,
+            label: None,
+            group,
+            group_index,
+        }
+    }
+
+    fn rules() -> XkbRules {
+        let mut rules = XkbRules::default();
+        rules.add(
+            "<xkbConfigRegistry version=\"1.1\"><layoutList>\
+             <layout><configItem><name>us</name><description>English (US)</description></configItem></layout>\
+             <layout><configItem><name>de</name><description>German</description></configItem></layout>\
+             <layout><configItem><name>fr</name><description>French</description></configItem></layout>\
+             </layoutList></xkbConfigRegistry>",
+        );
+        rules
+    }
+
     #[test]
-    fn the_active_layout_is_read_from_the_keyboard_with_every_layout() {
+    fn the_active_source_is_read_from_the_keyboard_with_its_groups_keymap() {
+        // Five sources in two groups: [de, fr, de] and [fr, de], each
+        // keymap with the locale layout (us) appended.
+        let sources = vec![
+            source(0, "de", 0, 0),
+            source(1, "fr", 0, 1),
+            source(2, "de", 0, 2),
+            source(3, "fr", 1, 0),
+            source(4, "de", 1, 1),
+        ];
+        let rules = rules();
+        let locale = ("us".to_string(), String::new());
         let inputs = vec![
             json!({"type": "pointer"}),
             json!({"identifier": "0:0:wlr_virtual_keyboard_v1", "type": "keyboard",
-                   "xkb_layout_names": ["German", "English (US)"], "xkb_active_layout_index": 0}),
+                   "xkb_layout_names": ["German", "French", "German", "English (US)"],
+                   "xkb_active_layout_index": 0}),
             json!({"identifier": "1:1:AT_keyboard", "type": "keyboard",
                    "xkb_layout_names": ["English (US)"], "xkb_active_layout_index": 0}),
             json!({"identifier": "0:0:x11-keyboard", "type": "keyboard",
-                   "xkb_layout_names": ["German", "English (US)"], "xkb_active_layout_index": 1}),
+                   "xkb_layout_names": ["French", "German", "English (US)"],
+                   "xkb_active_layout_index": 1}),
         ];
-        assert_eq!(active_layout(&inputs, 2), Some(1));
-        assert_eq!(active_layout(&inputs, 3), Some(0));
-        assert_eq!(active_layout(&inputs[..2], 2), Some(0));
-        assert_eq!(active_layout(&inputs[..1], 2), None);
+        // The x11 keyboard has group 1's keymap and is on its index 1.
+        assert_eq!(active_source(&inputs, &sources, &locale, &rules), Some(4));
+        // The locale layout's slot is no source: the previous one stays.
+        let inputs = vec![json!({"identifier": "0:0:x11-keyboard", "type": "keyboard",
+                   "xkb_layout_names": ["French", "German", "English (US)"],
+                   "xkb_active_layout_index": 2})];
+        assert_eq!(active_source(&inputs, &sources, &locale, &rules), None);
+        // Only a virtual keyboard has a known keymap: it counts.
+        let inputs = vec![
+            json!({"type": "pointer"}),
+            json!({"identifier": "0:0:wlr_virtual_keyboard_v1", "type": "keyboard",
+                   "xkb_layout_names": ["German", "French", "German", "English (US)"],
+                   "xkb_active_layout_index": 2}),
+        ];
+        assert_eq!(active_source(&inputs, &sources, &locale, &rules), Some(2));
+        // A keyboard with a keymap that is no group's: nothing.
+        let inputs = vec![json!({"identifier": "0:0:x11-keyboard", "type": "keyboard",
+                   "xkb_layout_names": ["English (US)"], "xkb_active_layout_index": 0})];
+        assert_eq!(active_source(&inputs, &sources, &locale, &rules), None);
     }
 
     #[test]

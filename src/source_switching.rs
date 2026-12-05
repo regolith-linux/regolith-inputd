@@ -13,7 +13,7 @@
 //! current source, and keeps the `current` key on the current source's
 //! position in the list. Others' writes to `current` are not followed.
 
-use crate::input_sources::{effective_sources, EffectiveSource};
+use crate::input_sources::{self, effective_sources, EffectiveSource};
 use crate::sources_service::{self, Call, Entry};
 use crate::utils;
 use crate::xkb_rules::XkbRules;
@@ -75,8 +75,26 @@ enum Msg {
 }
 
 struct Keyboard {
-    layouts: usize,
+    /// The names of the keyboard's layouts, as sway reports them.
+    names: Vec<String>,
     index: i64,
+}
+
+/// A keymap the daemon sent to sway.
+struct Sent {
+    /// Its `xkb_layout` and `xkb_variant` values.
+    keymap: (String, String),
+    /// Whether sway took every command.
+    taken: bool,
+    /// The layout names sway reports for it, read once the fence after it
+    /// came back.
+    names: Option<Vec<String>>,
+}
+
+/// Virtual keyboards (an input method's, a remote desktop's) keep the
+/// keymap of the program driving them.
+fn is_virtual(identifier: &str) -> bool {
+    identifier.contains("virtual_keyboard")
 }
 
 struct Switcher {
@@ -99,6 +117,11 @@ struct Switcher {
     fence_sent: u64,
     fence_seen: u64,
     rules: XkbRules,
+    /// The locale's layout, kept in every keymap.
+    locale: (String, String),
+    /// The keymap last sent, until the list changes or something else
+    /// changes the keyboards' keymap.
+    sent: Option<Sent>,
     bus: Option<DBusConnection>,
     /// What the service last announced: the entries and the current one.
     published: (Vec<Entry>, Option<usize>),
@@ -134,6 +157,8 @@ fn has_views(n: &Node) -> bool {
 impl Switcher {
     fn new() -> Switcher {
         let settings = Settings::new("org.gnome.desktop.input-sources");
+        let rules = XkbRules::load();
+        let locale = input_sources::locale_layout(&rules);
         // The keys written for one message (`mru-sources`, `current`) are
         // applied together after it: a reader never sees one without the
         // other, and with a file backend no write lands between them.
@@ -152,18 +177,125 @@ impl Switcher {
             keyboards: HashMap::new(),
             fence_sent: 0,
             fence_seen: 0,
-            rules: XkbRules::load(),
+            rules,
+            locale,
+            sent: None,
             bus: None,
             published: (Vec::new(), None),
             published_current: None,
         }
     }
 
-    /// Read the effective source list: what layout index i of sway's
-    /// layouts is.
-    fn read_sources(&mut self) {
-        self.listed = effective_sources(self.settings.get::<Vec<Source>>("sources"));
+    /// Read the effective source list: the usable sources, with the keymap
+    /// group and the index in it of each. Returns whether `sources` lists
+    /// any source at all, usable or not.
+    fn read_sources(&mut self) -> bool {
+        let configured: Vec<Source> = self.settings.get("sources");
+        let any = !configured.is_empty();
+        self.listed = effective_sources(configured, &self.rules);
         self.sources = self.listed.iter().map(|e| e.source.clone()).collect();
+        any
+    }
+
+    /// When sources are configured but none is usable, apply GNOME's
+    /// default layout, as GNOME does.
+    fn apply_default_layout(&mut self) {
+        info!("No usable input source, applying the default layout");
+        self.load_keymap(input_sources::DEFAULT_LAYOUT, "");
+    }
+
+    /// The names sway reports for the keymap of the group `group`, as the
+    /// rules describe its layouts.
+    fn group_names(&self, group: usize) -> Vec<String> {
+        input_sources::group_layout_names(&self.listed, group, &self.locale, &self.rules)
+    }
+
+    /// Whether a keyboard with the layouts `names` has the keymap of the
+    /// group `group`: sway names its layouts as the rules describe them, or
+    /// sway took that keymap from the daemon and reports it under these
+    /// names. libxkbcommon names some layouts unlike their description (the
+    /// Sun type 6 variants, ru(ruintl_en)), and without a rules description
+    /// no name is known in advance. `known` asks for names seen from sway:
+    /// before the fence after the keymap comes back, every keyboard counts.
+    fn has_keymap(&self, group: usize, names: &[String], known: bool) -> bool {
+        if names == self.group_names(group) {
+            return true;
+        }
+        let Some(sent) = &self.sent else {
+            return false;
+        };
+        let seen = match &sent.names {
+            Some(seen) => seen == names,
+            None => !known,
+        };
+        sent.taken
+            && seen
+            && sent.keymap == input_sources::group_keymap(&self.listed, group, &self.locale)
+    }
+
+    /// Once every event the keymap's commands caused has come, read the
+    /// names sway gives the keymap it took from a keyboard sway configures.
+    /// Names for another number of layouts mean the keymap was replaced in
+    /// the meantime (a reload): it is forgotten, and sent again.
+    fn learn_sent_names(&mut self) {
+        let Some(sent) = self.sent.as_ref() else {
+            return;
+        };
+        if !sent.taken || sent.names.is_some() {
+            return;
+        }
+        let mut keyboards: Vec<(&String, &Keyboard)> = self
+            .keyboards
+            .iter()
+            .filter(|(id, _)| !is_virtual(id))
+            .collect();
+        keyboards.sort_by_key(|(id, _)| *id);
+        let Some(names) = keyboards.first().map(|(_, k)| k.names.clone()) else {
+            return;
+        };
+        if names.len() == sent.keymap.0.split(',').count() {
+            if let Some(sent) = self.sent.as_mut() {
+                sent.names = Some(names);
+            }
+        } else {
+            self.sent = None;
+        }
+    }
+
+    /// Send the keymap of `layouts` and `variants` to every keyboard. sway
+    /// compiles every input command against the other stored field, so a
+    /// new variant next to the old layouts (or new layouts next to the old
+    /// variants) can be rejected. Clear the variants, then set the layouts,
+    /// then their variants: each step is valid on its own. Returns whether
+    /// sway took every command.
+    fn load_keymap(&mut self, layouts: &str, variants: &str) -> bool {
+        let cmds = [
+            String::from("input type:keyboard xkb_variant ''"),
+            format!("input type:keyboard xkb_layout '{layouts}'"),
+            format!("input type:keyboard xkb_variant '{variants}'"),
+        ];
+        let mut applied = true;
+        let Some(c) = self.conn.as_mut() else {
+            return false;
+        };
+        for cmd in cmds {
+            info!("{cmd}");
+            match c.run_command(&cmd) {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        if let Err(e) = outcome {
+                            warn!("{cmd}: {e}");
+                            applied = false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("{cmd}: {e}");
+                    applied = false;
+                }
+            }
+        }
+        applied
     }
 
     /// The layout index of a source's first entry.
@@ -195,7 +327,7 @@ impl Switcher {
     }
 
     fn startup(&mut self) {
-        self.read_sources();
+        let configured = self.read_sources();
         self.per_window = self.settings.boolean("per-window");
         let saved: Vec<Source> = self.settings.get::<Vec<Source>>("mru-sources");
         self.set_recent(saved);
@@ -208,6 +340,8 @@ impl Switcher {
         if let Some(first) = first {
             info!("Starting on input source {:?}", self.sources[first]);
             self.activate(first, false);
+        } else if configured {
+            self.apply_default_layout();
         }
     }
 
@@ -237,7 +371,7 @@ impl Switcher {
             self.keyboards.insert(
                 i.identifier,
                 Keyboard {
-                    layouts: i.xkb_layout_names.len(),
+                    names: i.xkb_layout_names,
                     index: i.xkb_active_layout_index.unwrap_or(0),
                 },
             );
@@ -261,24 +395,61 @@ impl Switcher {
         }
     }
 
-    /// Put every keyboard that has the source list's layouts on `index`.
+    /// Put every keyboard on the entry at `index` of the source list. When
+    /// sway doesn't have the entry's group's keymap it is loaded first,
+    /// then the entry's index in the group is locked.
     fn switch_all(&mut self, index: usize) {
-        let n = self.sources.len();
+        let Some(entry) = self.listed.get(index).cloned() else {
+            return;
+        };
+        let group = entry.group;
+        let keymap = input_sources::group_keymap(&self.listed, group, &self.locale);
+        let mut changed = false;
+        let has = self
+            .keyboards
+            .values()
+            .any(|k| self.has_keymap(group, &k.names, false));
+        // A keymap sway refused, or took without its fence coming back yet,
+        // isn't sent again until the list or the keyboards' keymap changes
+        // otherwise: sending it on every re-assertion would never end.
+        let sent_already = self
+            .sent
+            .as_ref()
+            .is_some_and(|s| s.keymap == keymap && (!s.taken || s.names.is_none()));
+        if !has && !sent_already {
+            let taken = self.load_keymap(&keymap.0, &keymap.1);
+            self.sent = Some(Sent {
+                keymap,
+                taken,
+                names: None,
+            });
+            // sway keeps the active index when the keymap it gets is the
+            // one it has, so the index is unknown and is locked below
+            // whatever it is.
+            for keyboard in self.keyboards.values_mut() {
+                keyboard.index = -1;
+            }
+            // The fence also marks the keymap's own events.
+            changed = true;
+        }
+        let group_index = entry.group_index as i64;
         let needed = self
             .keyboards
             .values()
-            .any(|k| k.layouts == n && k.index != index as i64);
-        if !needed {
-            return;
-        }
-        let cmd = format!("input type:keyboard xkb_switch_layout {index}");
-        debug!("{cmd}");
-        if let Some(c) = self.conn.as_mut() {
-            if let Err(e) = c.run_command(&cmd) {
-                warn!("{e}");
+            .any(|k| self.has_keymap(group, &k.names, false) && k.index != group_index);
+        if needed {
+            let cmd = format!("input type:keyboard xkb_switch_layout {group_index}");
+            debug!("{cmd}");
+            if let Some(c) = self.conn.as_mut() {
+                if let Err(e) = c.run_command(&cmd) {
+                    warn!("{e}");
+                }
             }
+            changed = true;
         }
-        self.send_fence();
+        if changed {
+            self.send_fence();
+        }
     }
 
     /// Make the entry at layout index `index` the current one. Its source
@@ -325,7 +496,11 @@ impl Switcher {
     fn sources_changed(&mut self) {
         let old = std::mem::take(&mut self.sources);
         let current = self.current.take().and_then(|i| old.get(i).cloned());
-        self.read_sources();
+        let configured = self.read_sources();
+        // A keymap sway refused may be fine next to the new list's.
+        if self.sent.as_ref().is_some_and(|s| !s.taken) {
+            self.sent = None;
+        }
         let windows = std::mem::take(&mut self.windows);
         for (w, i) in windows {
             if let Some(i) = old.get(i).and_then(|s| self.index_of(s)) {
@@ -341,6 +516,8 @@ impl Switcher {
         };
         if let Some(i) = keep.or_else(fallback) {
             self.activate(i, false);
+        } else if configured {
+            self.apply_default_layout();
         }
         // The keymap event (or the fence) re-asserts once sway has the new list.
         self.send_fence();
@@ -447,6 +624,7 @@ impl Switcher {
                     if let Ok(n) = n.parse::<u64>() {
                         self.fence_seen = self.fence_seen.max(n);
                         if !self.fenced() {
+                            self.learn_sent_names();
                             self.reassert();
                         }
                     }
@@ -461,28 +639,51 @@ impl Switcher {
             return;
         }
         let id = ie.input.identifier;
-        let layouts = ie.input.xkb_layout_names.len();
+        let names = ie.input.xkb_layout_names;
         let index = ie.input.xkb_active_layout_index.unwrap_or(0);
         match ie.change {
             InputChange::Removed => {
                 self.keyboards.remove(&id);
             }
             InputChange::Added | InputChange::XkbKeymap => {
-                self.keyboards.insert(id, Keyboard { layouts, index });
-                // Hotplug or a new keymap: sway may have reset layouts.
+                // Hotplug or a new keymap: sway may have reset layouts. One
+                // that comes while no fence is out isn't the daemon's: the
+                // keymap it sent may be gone.
+                if !self.fenced() && !is_virtual(&id) {
+                    self.sent = None;
+                }
+                self.keyboards.insert(id, Keyboard { names, index });
                 self.send_fence();
             }
             InputChange::XkbLayout => {
-                self.keyboards.insert(id, Keyboard { layouts, index });
-                if self.fenced() || layouts != self.sources.len() {
+                self.keyboards.insert(
+                    id,
+                    Keyboard {
+                        names: names.clone(),
+                        index,
+                    },
+                );
+                if self.fenced() {
                     return;
                 }
-                let index = index as usize;
-                if self.current != Some(index) {
-                    if let Some(s) = self.sources.get(index) {
-                        info!("User switched to {s:?} at layout {index}");
-                        self.activate(index, true);
-                    }
+                // A user's switch is an index in the keymap the daemon
+                // loaded for the current source's group. A keymap it didn't
+                // apply, and the locale layout's slot in one it did, are no
+                // source's.
+                let Some(group) = self.current.map(|i| self.listed[i].group) else {
+                    return;
+                };
+                if !self.has_keymap(group, &names, true) {
+                    return;
+                }
+                let members = &input_sources::groups(&self.listed)[group];
+                let Some(&source) = members.get(index as usize) else {
+                    return;
+                };
+                if self.current != Some(source) {
+                    let s = self.sources[source].clone();
+                    info!("User switched to {s:?} at layout {index}");
+                    self.activate(source, true);
                 }
             }
             _ => {}

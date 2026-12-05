@@ -13,7 +13,8 @@ Architecture: any
 Multi-Arch: foreign
 Depends: ${misc:Depends}, ${shlibs:Depends},
  dconf-gsettings-backend | gsettings-backend,
- gsettings-desktop-schemas
+ gsettings-desktop-schemas,
+ iso-codes
 Recommends: gnome-control-center
 Description: Daemon for synchronizing between 
   the input states stored in gsettings and sway 

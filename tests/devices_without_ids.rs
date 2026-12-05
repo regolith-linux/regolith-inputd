@@ -56,6 +56,11 @@ fn a_virtual_keyboard_does_not_stop_the_daemon_at_startup() {
 fn a_virtual_keyboard_does_not_stop_reload_handling() {
     let (sway, mut daemon) = Daemon::start_with_inputs("noids-reload", KEYFILE, INPUTS);
     sway.wait_for_startup();
+    // The keymap is the source switcher's: wait until it follows sway's
+    // events and has applied the startup one, or it could miss a reload.
+    sway.wait_for_subscribers(2);
+    sway.wait_for_get_tree();
+    sway.wait_for(0, "input type:keyboard xkb_layout");
     // Two reloads: the first must re-apply the settings, and must not end
     // the handling of the second.
     for _ in 0..2 {

@@ -191,6 +191,53 @@ fn without_per_window_the_source_is_global() {
     assert_stays(&sway, &["us", "de"], 1);
 }
 
+/// The rules description sway names the layouts after, in the test where
+/// the daemon finds none.
+const SWAY_RULES: &str = "<xkbConfigRegistry version=\"1.1\"><layoutList>\
+    <layout><configItem><name>us</name><description>English (US)</description></configItem></layout>\
+    <layout><configItem><name>de</name><description>German</description></configItem></layout>\
+    <layout><configItem><name>fr</name><description>French</description></configItem></layout>\
+    </layoutList></xkbConfigRegistry>";
+
+#[test]
+fn a_keymap_named_unlike_its_rules_is_loaded_once_and_followed() {
+    // libxkbcommon names some layouts unlike their rules description, and
+    // without a rules description no name is known in advance: here sway
+    // names the layouts while the daemon finds no description.
+    let (sway, daemon) = Daemon::start_with_unknown_names(
+        "names-unknown",
+        &keyfile("[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr')]", ""),
+        INPUTS,
+        SWAY_RULES,
+    );
+    sway.wait_for_startup();
+    sway.wait_for_subscribers(2);
+    sway.wait_for_get_tree();
+    let layouts = ["English (US)", "German", "French"];
+    // How many keymaps the daemon sent.
+    let loads = || {
+        sway.single_commands()
+            .iter()
+            .filter(|c| c.starts_with("input type:keyboard xkb_layout "))
+            .count()
+    };
+    sway.wait_for_layout(&layouts, 0);
+    // The keymap isn't sent again and again, and the user's switches in it
+    // are followed.
+    sway.user_switch(2);
+    wait_for_mru(&daemon, "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]");
+    assert_stays(&sway, &layouts, 2);
+    assert_eq!(loads(), 1, "sway got {:?}", sway.commands());
+    // A reload resets the keymap: it is loaded again, once, on the same
+    // source.
+    let seen = sway.commands().len();
+    sway.send_tick(r#"{"status": "reload_done"}"#);
+    sway.wait_for(seen, "input type:keyboard xkb_layout");
+    sway.wait_for_layout(&layouts, 2);
+    assert_stays(&sway, &layouts, 2);
+    assert_eq!(loads(), 2, "sway got {:?}", sway.commands());
+}
+
 /// Wait until `current` is `expected`.
 fn wait_for_current(daemon: &Daemon, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
