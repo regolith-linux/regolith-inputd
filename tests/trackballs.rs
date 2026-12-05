@@ -243,3 +243,49 @@ fn middle_click_emulation_reaches_mice_and_trackballs_apart() {
         );
     }
 }
+
+/// sway takes a device's identifier from its name, which the device itself
+/// reports. A quote mark in it can't end the argument early and run a
+/// command of its own; a trackball sway can't be told about intact is
+/// skipped.
+#[test]
+fn trackballs_are_set_by_their_exact_identifier() {
+    let (sway, mut daemon) =
+        Daemon::start_with_inputs("trackball-quoting", KEYFILE, &inputs(false));
+    sway.wait_for_startup();
+    let seen = sway.commands().len();
+    sway.add_input(pointer("1:2:Bad_TrackBall\\", "Bad TrackBall", true));
+    sway.add_input(pointer(
+        "1149:2:Odd\";exec_x;\"TrackBall",
+        "Odd TrackBall",
+        true,
+    ));
+    let odd = "input '1149:2:Odd\";exec_x;\"TrackBall'";
+    assert!(
+        sway.wait_for_command(seen, &format!("{odd} accel_profile flat")),
+        "sway got {:?}",
+        sway.commands()
+    );
+    let list = sway
+        .commands()
+        .into_iter()
+        .skip(seen)
+        .find(|c| c.contains("accel_profile flat"))
+        .unwrap();
+    let mut expected = vec![
+        format!("{odd} accel_profile flat"),
+        format!("{odd} scroll_method on_button_down"),
+        format!("{odd} scroll_button 275"),
+        format!("{odd} scroll_button_lock enabled"),
+    ];
+    if middle_click_keys() {
+        expected.push(format!("{odd} middle_emulation enabled"));
+    }
+    assert_eq!(list, expected.join("; "));
+    assert!(
+        !sway.commands()[seen..].iter().any(|c| c.contains("Bad_")),
+        "sway got {:?}",
+        sway.commands()
+    );
+    assert!(daemon.is_running());
+}

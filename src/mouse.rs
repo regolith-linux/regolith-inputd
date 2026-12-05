@@ -1,3 +1,4 @@
+use crate::quoting::input_device;
 use crate::traits::{InputHandler, PointerMethods, PrimitiveToSwayType, SwayTypeToPrimitive};
 use crate::utils;
 use gio::{prelude::SettingsExtManual, traits::SettingsExt, Settings};
@@ -82,9 +83,9 @@ fn middle_emulation_commands(devices: &[Value], enabled: bool) -> Vec<String> {
         .filter(|d| utils::str_field(d, "type") == "pointer" && !utils::is_trackball(d))
         .filter(|d| !is_pointing_stick(d))
         .filter(|d| utils::offers(d, "middle_emulation"))
-        .map(|d| {
-            let identifier = utils::str_field(d, "identifier");
-            format!("input \"{identifier}\" middle_emulation {value}")
+        .filter_map(|d| {
+            let device = input_device(utils::str_field(d, "identifier"), "middle emulation")?;
+            Some(format!("input {device} middle_emulation {value}"))
         })
         .collect()
 }
@@ -197,6 +198,20 @@ mod tests {
         assert_eq!(
             middle_emulation_commands(&devices, false),
             ["input \"1:1:Mouse\" middle_emulation disabled"]
+        );
+    }
+
+    #[test]
+    fn mice_are_set_by_their_exact_identifier() {
+        let devices = [
+            json!({"identifier": "1:1:Mouse_\"A\";exec_x", "name": "Mouse", "type": "pointer",
+                   "libinput": {"middle_emulation": "disabled"}}),
+            json!({"identifier": "1:2:Mouse\\", "name": "Mouse", "type": "pointer",
+                   "libinput": {"middle_emulation": "disabled"}}),
+        ];
+        assert_eq!(
+            middle_emulation_commands(&devices, true),
+            ["input '1:1:Mouse_\"A\";exec_x' middle_emulation enabled"]
         );
     }
 }

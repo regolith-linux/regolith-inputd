@@ -12,6 +12,7 @@
 //! lowercase hexadecimal. A value matches a monitor under either set of
 //! names, so the value the X11 session uses works here too.
 
+use crate::quoting::{input_device, sway_argument};
 use crate::utils;
 use gio::{prelude::*, Settings, SettingsSchemaSource};
 use glib::SignalHandlerId;
@@ -157,11 +158,26 @@ fn chosen_output<'a>(output: &[String], monitors: &'a [Monitor]) -> Option<&'a M
 }
 
 /// The command mapping a touchscreen to `output`, or to the whole desktop.
-fn map_command(identifier: &str, output: Option<&Monitor>) -> String {
-    match output {
-        Some(monitor) => format!("input \"{identifier}\" map_to_output \"{}\"", monitor.name),
-        None => format!("input \"{identifier}\" map_to_output *"),
-    }
+/// `None`, with a warning, if sway can't receive the touchscreen's
+/// identifier or the output's name intact.
+fn map_command(identifier: &str, output: Option<&Monitor>) -> Option<String> {
+    let input = input_device(identifier, "output mapping")?;
+    // Not `last`: the commands go to sway as one list, joined with `;`.
+    let output = match output {
+        Some(monitor) => match sway_argument(&monitor.name, '"', false) {
+            Ok(output) => output,
+            Err(e) => {
+                warn!(
+                    "Input {identifier:?} keeps its output mapping: \
+                     sway can't receive the name of output {:?}, {e}",
+                    monitor.name
+                );
+                return None;
+            }
+        },
+        None => String::from("*"),
+    };
+    Some(format!("input {input} map_to_output {output}"))
 }
 
 /// A touchscreen sway reports.
@@ -287,6 +303,9 @@ impl TouchscreenHandler {
                 }
                 let chosen = chosen_output(&output, monitors.as_deref().unwrap_or_default());
                 map_command(&device.identifier, chosen)
+            };
+            let Some(command) = command else {
+                continue;
             };
             state.mapped.insert(device.identifier.clone());
             commands.push(command);
@@ -549,12 +568,32 @@ mod tests {
     fn mapping_commands() {
         let edp = monitor("eDP-1", "BOE", "NV140", "B1");
         assert_eq!(
-            map_command("1:2:Touch", Some(&edp)),
+            map_command("1:2:Touch", Some(&edp)).unwrap(),
             "input \"1:2:Touch\" map_to_output \"eDP-1\""
         );
         assert_eq!(
-            map_command("1:2:Touch", None),
+            map_command("1:2:Touch", None).unwrap(),
             "input \"1:2:Touch\" map_to_output *"
         );
+    }
+
+    #[test]
+    fn touchscreens_are_mapped_by_their_exact_identifier() {
+        let odd = monitor("HDMI-A-1 \"x\"", "BOE", "NV140", "B1");
+        assert_eq!(
+            map_command("1:2:Touch_\"A\";exec_x", Some(&odd)).unwrap(),
+            "input '1:2:Touch_\"A\";exec_x' map_to_output 'HDMI-A-1 \"x\"'"
+        );
+        assert_eq!(
+            map_command("1:2:Touch_'$x'", None).unwrap(),
+            "input \"1:2:Touch_'$$x'\" map_to_output *"
+        );
+        assert_eq!(map_command("1:2:Touch\\", None), None);
+        assert_eq!(
+            map_command("1:2:Touch\\\\", None).unwrap(),
+            "input \"1:2:Touch\"\\\\ map_to_output *"
+        );
+        let trailing = monitor("eDP-1\\", "BOE", "NV140", "B1");
+        assert_eq!(map_command("1:2:Touch", Some(&trailing)), None);
     }
 }

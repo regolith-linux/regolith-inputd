@@ -6,6 +6,7 @@
 //! lock, middle-click emulation) are applied to each trackball by its
 //! identifier, which wins over sway's type commands.
 
+use crate::quoting::input_device;
 use crate::traits::{
     sway_accel_profile, InputHandler, PrimitiveToSwayType, SwayTypeToPrimitive, ACCEL_PROFILE_SET,
     TRACKBALL_PROFILE,
@@ -127,15 +128,18 @@ impl TrackballHandler {
         let mut commands = Vec::new();
         for device in trackballs {
             let identifier = utils::str_field(device, "identifier");
+            let Some(input) = input_device(identifier, "trackball settings") else {
+                continue;
+            };
             if let Some(profile) = profile {
-                commands.push(format!("input \"{identifier}\" accel_profile {profile}"));
+                commands.push(format!("input {input} accel_profile {profile}"));
             }
             if let Some((button, lock)) = scroll {
-                commands.extend(scroll_commands(identifier, button, lock));
+                commands.extend(scroll_commands(&input, button, lock));
             }
             if let Some(enabled) = middle.filter(|_| utils::offers(device, "middle_emulation")) {
                 let enabled: &str = enabled.to_sway_type().to_primitive();
-                commands.push(format!("input \"{identifier}\" middle_emulation {enabled}"));
+                commands.push(format!("input {input} middle_emulation {enabled}"));
             }
         }
         if profile.is_some() {
@@ -171,16 +175,17 @@ fn scroll_button_code(button: i32) -> Option<i32> {
 
 /// Commands for a trackball's scroll-wheel emulation: scrolling while
 /// `button` is held, or no button scrolling for 0, with the button lock.
-fn scroll_commands(identifier: &str, button: i32, lock: bool) -> Vec<String> {
+/// `input` is the trackball as [`input_device`] writes it.
+fn scroll_commands(input: &str, button: i32, lock: bool) -> Vec<String> {
     let mut commands = match scroll_button_code(button) {
         Some(code) => vec![
-            format!("input \"{identifier}\" scroll_method on_button_down"),
-            format!("input \"{identifier}\" scroll_button {code}"),
+            format!("input {input} scroll_method on_button_down"),
+            format!("input {input} scroll_button {code}"),
         ],
-        None => vec![format!("input \"{identifier}\" scroll_method none")],
+        None => vec![format!("input {input} scroll_method none")],
     };
     let lock: &str = lock.to_sway_type().to_primitive();
-    commands.push(format!("input \"{identifier}\" scroll_button_lock {lock}"));
+    commands.push(format!("input {input} scroll_button_lock {lock}"));
     commands
 }
 
@@ -260,14 +265,14 @@ mod tests {
     #[test]
     fn scroll_button_zero_turns_button_scrolling_off() {
         assert_eq!(
-            scroll_commands("1:2:Ball", 0, true),
+            scroll_commands("\"1:2:Ball\"", 0, true),
             [
                 "input \"1:2:Ball\" scroll_method none",
                 "input \"1:2:Ball\" scroll_button_lock enabled",
             ]
         );
         assert_eq!(
-            scroll_commands("1:2:Ball", 8, false),
+            scroll_commands("\"1:2:Ball\"", 8, false),
             [
                 "input \"1:2:Ball\" scroll_method on_button_down",
                 "input \"1:2:Ball\" scroll_button 275",
