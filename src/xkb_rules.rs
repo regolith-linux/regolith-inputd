@@ -12,9 +12,14 @@
 //! system's `$XKB_CONFIG_ROOT` (`/usr/share/X11/xkb` by default). The first
 //! description of a layout or variant wins. `evdev.extras.xml` is read after
 //! `evdev.xml`, so a configured source from the extra layouts is named too.
+//!
+//! The same descriptions say which languages and countries a layout or
+//! variant is for (its `languageList` and `countryList`); the session's
+//! locale layout is looked up there.
 
 use crate::input_sources::{element, strip_comments};
 use log::debug;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -33,17 +38,21 @@ pub struct Description {
     pub name: String,
 }
 
-/// A layout or variant as a rules description gives it.
+/// A layout or variant as a rules description gives it: its texts, and the
+/// ISO 639 language codes and ISO 3166 country codes it lists.
 struct Item {
     short: Option<String>,
     name: String,
+    languages: Vec<String>,
+    countries: Vec<String>,
 }
 
 /// The layouts and variants of the rules descriptions, by `layout` and by
-/// `layout+variant`.
+/// `layout+variant`, and those keys in the order they were described.
 #[derive(Default)]
 pub struct XkbRules {
     items: HashMap<String, Item>,
+    order: Vec<String>,
 }
 
 /// The directories searched for XKB data, in libxkbregistry's order.
@@ -79,27 +88,99 @@ impl XkbRules {
         rules
     }
 
+    /// Whether no rules description was found. Without one, no layout can
+    /// be checked, so every source is kept.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The rules of one rules description (a test's own).
+    pub fn from_xml(xml: &str) -> XkbRules {
+        let mut rules = XkbRules::default();
+        rules.add(xml);
+        rules
+    }
+
     /// Add the layouts and variants of a rules description that aren't
     /// described yet. A layout listed only to add variants to it (without a
     /// description of its own) leaves the layout's description as it is.
-    fn add(&mut self, xml: &str) {
+    pub(crate) fn add(&mut self, xml: &str) {
         let text = strip_comments(xml);
         for block in blocks(&text, "layout") {
             let (head, variants) = block.split_once("<variantList").unwrap_or((block, ""));
             let Some((layout, item)) = config_item(head) else {
                 continue;
             };
+            if let Some(item) = item {
+                self.insert(layout.clone(), item);
+            }
             for variant in blocks(variants, "variant") {
                 if let Some((variant, Some(item))) = config_item(variant) {
-                    self.items
-                        .entry(format!("{layout}+{variant}"))
-                        .or_insert(item);
+                    self.insert(format!("{layout}+{variant}"), item);
                 }
             }
-            if let Some(item) = item {
-                self.items.entry(layout).or_insert(item);
-            }
         }
+    }
+
+    /// Describe `key` unless an earlier description did.
+    fn insert(&mut self, key: String, item: Item) {
+        if let Entry::Vacant(entry) = self.items.entry(key.clone()) {
+            entry.insert(item);
+            self.order.push(key);
+        }
+    }
+
+    /// The layout and variant (empty for none) for a language, given as
+    /// the codes it may be listed under (`languages`), spoken in the
+    /// country `country` (an ISO 3166 code, empty when unknown). Of the
+    /// layouts and variants that list the language, the first found in
+    /// this order is taken: a layout that also lists the country (pt in
+    /// Brazil gets br, German in Switzerland ch), a layout named like the
+    /// language (de), a variant of a layout that lists the country, then
+    /// any layout, then any variant, each in the rules' order. `None` when
+    /// no layout or variant lists the language.
+    pub fn layout_for_language(
+        &self,
+        languages: &[String],
+        country: &str,
+    ) -> Option<(String, String)> {
+        let listed: Vec<(&str, &str, &Item)> = self
+            .order
+            .iter()
+            .filter_map(|key| {
+                let item = &self.items[key];
+                let speaks = item
+                    .languages
+                    .iter()
+                    .any(|l| languages.iter().any(|c| c.eq_ignore_ascii_case(l)));
+                let (layout, variant) = key.split_once('+').unwrap_or((key, ""));
+                speaks.then_some((layout, variant, item))
+            })
+            .collect();
+        let in_country = |layout: &str| {
+            !country.is_empty()
+                && self.items.get(layout).is_some_and(|main| {
+                    main.countries
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(country))
+                })
+        };
+        let named_like = |layout: &str| languages.iter().any(|c| c == layout);
+        // Whether a layout and variant (empty for none) are in a tier.
+        type Tier<'a> = &'a dyn Fn(&str, &str) -> bool;
+        let tiers: [Tier; 5] = [
+            &|l, v| v.is_empty() && in_country(l),
+            &|l, v| v.is_empty() && named_like(l),
+            &|l, v| !v.is_empty() && in_country(l),
+            &|_, v| v.is_empty(),
+            &|_, _| true,
+        ];
+        tiers.iter().find_map(|tier| {
+            listed
+                .iter()
+                .find(|(l, v, _)| tier(l, v))
+                .map(|(l, v, _)| (l.to_string(), v.to_string()))
+        })
     }
 
     /// The short form and the name of `layout` with `variant` (empty for
@@ -160,8 +241,20 @@ fn config_item(xml: &str) -> Option<(String, Option<Item>)> {
         .map(|description| Item {
             short: element(item, "shortDescription").filter(|s| !s.is_empty()),
             name: description,
+            languages: codes(item, "languageList", "iso639Id"),
+            countries: codes(item, "countryList", "iso3166Id"),
         });
     Some((name, description))
+}
+
+/// The codes listed as `<id>` elements in the `<list>` of a configItem.
+fn codes(item: &str, list: &str, id: &str) -> Vec<String> {
+    blocks(item, list)
+        .into_iter()
+        .flat_map(|list| blocks(list, id))
+        .map(|code| code.trim().to_string())
+        .filter(|code| !code.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

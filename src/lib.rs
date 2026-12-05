@@ -11,7 +11,10 @@ mod touchscreen;
 mod trackball;
 mod traits;
 mod utils;
-mod xkb_rules;
+/// Public for the integration tests' stand-in sway, which names keymaps
+/// from the same rules descriptions.
+#[doc(hidden)]
+pub mod xkb_rules;
 
 use cursor::CursorHandler;
 use input_sources::InputSourcesHandler;

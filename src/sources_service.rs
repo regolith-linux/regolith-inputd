@@ -14,7 +14,7 @@
 //! The switcher owns the state: method calls are queued to it like sway's
 //! events, and it answers them (see [`crate::source_switching`]).
 
-use crate::input_sources::EffectiveSource;
+use crate::input_sources::{language_name, EffectiveSource, EngineLabel};
 use crate::xkb_rules::XkbRules;
 use gio::{BusNameOwnerFlags, DBusConnection, DBusMethodInvocation, DBusNodeInfo};
 use glib::{ToVariant, Variant, VariantDict, VariantTy};
@@ -55,16 +55,40 @@ pub struct Entry {
     pub variant: String,
 }
 
-/// The entries for the effective sources, in their order. As in GNOME, a
-/// short form that several entries share is numbered with subscript digits
-/// in list order; one that a single entry has stays bare.
+/// An IBus source's short form, as in GNOME: the engine's symbol, else
+/// its language code (the part before any `_`), else the keyboard glyph.
+fn engine_short_name(label: &EngineLabel) -> String {
+    if !label.symbol.is_empty() {
+        return label.symbol.clone();
+    }
+    let code = label.language.split('_').next().unwrap_or_default();
+    if code.len() == 2 || code.len() == 3 {
+        return code.to_lowercase();
+    }
+    String::from("\u{2328}")
+}
+
+/// An IBus source's name, as in GNOME: the language's name and the engine's
+/// long name.
+fn engine_display_name(label: &EngineLabel) -> String {
+    format!("{} ({})", language_name(&label.language), label.longname)
+}
+
+/// The entries for the effective sources, in their order. An IBus source is
+/// labelled with its engine's own data, as in GNOME; an xkb source with the
+/// rules' description of its layout or variant. A short form that several
+/// entries share is numbered with subscript digits in list order; one that
+/// a single entry has stays bare.
 pub fn entries(sources: &[EffectiveSource], rules: &XkbRules) -> Vec<Entry> {
     let mut entries: Vec<Entry> = sources
         .iter()
         .map(|s| {
-            let (short, name) = match rules.describe(&s.layout, &s.variant) {
-                Some(d) => (d.short, d.name),
-                None => (s.layout.clone(), s.source.1.clone()),
+            let (short, name) = match &s.label {
+                Some(label) => (engine_short_name(label), engine_display_name(label)),
+                None => match rules.describe(&s.layout, &s.variant) {
+                    Some(d) => (d.short, d.name),
+                    None => (s.layout.clone(), s.source.1.clone()),
+                },
             };
             Entry {
                 position: s.position,
@@ -205,7 +229,7 @@ pub fn emit_changed(bus: &DBusConnection) {
 #[cfg(test)]
 mod tests {
     use super::{entries, input_sources_reply, subscript, Entry};
-    use crate::input_sources::effective_sources;
+    use crate::input_sources::{effective_sources, language_name, EffectiveSource, EngineLabel};
     use crate::xkb_rules::XkbRules;
     use glib::VariantDict;
 
@@ -214,10 +238,55 @@ mod tests {
             .iter()
             .map(|(k, i)| (k.to_string(), i.to_string()))
             .collect();
-        entries(&effective_sources(sources), &XkbRules::default())
-            .into_iter()
-            .map(|e| (e.position, e.short))
-            .collect()
+        entries(
+            &effective_sources(sources, &XkbRules::default()),
+            &XkbRules::default(),
+        )
+        .into_iter()
+        .map(|e| (e.position, e.short))
+        .collect()
+    }
+
+    #[test]
+    fn ibus_sources_are_labelled_with_their_engines_data() {
+        let label = |symbol: &str, language: &str| {
+            Some(EngineLabel {
+                symbol: symbol.into(),
+                language: language.into(),
+                longname: "Anthy".into(),
+            })
+        };
+        let source = |position: u32, label: Option<EngineLabel>| EffectiveSource {
+            source: ("ibus".into(), "anthy".into()),
+            position,
+            layout: "jp".into(),
+            variant: "".into(),
+            engine: Some("anthy".into()),
+            label,
+            group: 0,
+            group_index: 0,
+        };
+        let sources = vec![
+            source(0, label("\u{3042}", "ja")),
+            source(1, label("", "ja")),
+            source(2, label("", "")),
+        ];
+        let entries = entries(&sources, &XkbRules::default());
+        let labels: Vec<(String, String)> =
+            entries.into_iter().map(|e| (e.short, e.name)).collect();
+        // The name is the language's (Japanese, from the system's iso-codes)
+        // and the engine's long name. The engine's symbol is the short form;
+        // without one the language code is used, and without either the
+        // keyboard glyph.
+        let japanese = format!("{} (Anthy)", language_name("ja"));
+        assert_eq!(
+            labels,
+            vec![
+                ("\u{3042}".into(), japanese.clone()),
+                ("ja".into(), japanese),
+                ("\u{2328}".into(), "Other (Anthy)".into()),
+            ]
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use regolith_inputd::xkb_rules::XkbRules;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -67,6 +68,40 @@ struct State {
     tree_requests: usize,
     /// How many times a client asked for the outputs.
     output_requests: usize,
+    /// The keyboards' layouts and variants as the keymap commands set them.
+    xkb_layouts: Vec<String>,
+    xkb_variants: Vec<String>,
+    /// The rules the keymaps are checked against and named with, as
+    /// libxkbcommon does for sway: a keymap naming a layout or variant the
+    /// rules don't know is refused whole, and a keymap keeps at most four
+    /// layouts (the rest are ignored, successfully).
+    rules: XkbRules,
+    /// How many keymap changes the clients were sent (a new keymap, a
+    /// keyboard plugged in, a layout switch the daemon asked for), and how
+    /// many of them came before the source switcher's latest fence tick.
+    keymap_changes: u64,
+    fenced_changes: u64,
+}
+
+/// The payload prefix of the source switcher's fence ticks.
+const SWITCHER_FENCE: &str = "regolith-inputd:sources:";
+
+/// The XKB rules description (evdev.xml) the daemon finds on the system,
+/// and the one the stand-in sway checks and names keymaps with; none for
+/// either by default.
+#[derive(Clone, Copy, Default)]
+struct Rules<'a> {
+    daemon: Option<&'a str>,
+    sway: Option<&'a str>,
+}
+
+/// The rules description `xml`, or none. Without one nothing can be
+/// checked, and every layout passes under its own name.
+fn rules_from(xml: Option<&str>) -> XkbRules {
+    match xml {
+        Some(xml) => XkbRules::from_xml(xml),
+        None => XkbRules::default(),
+    }
 }
 
 impl State {
@@ -103,40 +138,95 @@ impl State {
         }
     }
 
-    /// Run the keyboard part of a sway command.
-    fn run(&mut self, cmd: &str) {
-        let Some(arg) = cmd.strip_prefix("input type:keyboard ") else {
-            return;
-        };
-        if let Some(index) = arg.strip_prefix("xkb_switch_layout ") {
-            self.switch_layout(index.parse().unwrap());
-            return;
+    /// The names libxkbcommon would report for `layouts` with `variants`,
+    /// or None when one of them is unknown and sway would refuse the whole
+    /// keymap, leaving the old one in place. Only the first four layouts
+    /// take part: sway ignores the rest, and answers success.
+    fn names_for(&self, layouts: &[String], variants: &[String]) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        for (i, layout) in layouts.iter().enumerate() {
+            if names.len() == 4 {
+                break;
+            }
+            let variant = variants.get(i).map_or("", String::as_str);
+            if self.rules.is_empty() {
+                names.push(layout.clone());
+            } else {
+                names.push(self.rules.describe(layout, variant)?.name);
+            }
         }
-        let layouts = arg
-            .strip_prefix("xkb_layout '")
-            .map(|l| l.trim_end_matches('\''));
-        if layouts.is_none() && !arg.starts_with("xkb_variant ") && !arg.starts_with("xkb_options ")
-        {
-            return;
-        }
+        Some(names)
+    }
+
+    /// Apply a new keymap: reset the active layout to the first one and
+    /// tell the subscribed clients, as sway does when it compiles a keymap.
+    fn apply_keymap(&mut self, names: Vec<String>) {
         let mut changed = Vec::new();
         for kbd in self.keyboards() {
-            if let Some(layouts) = layouts {
-                kbd["xkb_layout_names"] = layouts.split(',').collect::<Vec<_>>().into();
-            }
+            kbd["xkb_layout_names"] = names.clone().into();
             kbd["xkb_active_layout_index"] = 0.into();
-            kbd["xkb_active_layout_name"] = kbd["xkb_layout_names"][0].clone();
+            kbd["xkb_active_layout_name"] = names[0].clone().into();
             changed.push(kbd.clone());
         }
+        self.keymap_changes += 1;
         for kbd in changed {
             let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
             self.emit(INPUT_EVENT, "input", &event);
         }
     }
+
+    /// Run the keyboard part of a sway command; false when sway would
+    /// refuse it.
+    fn run(&mut self, cmd: &str) -> bool {
+        let Some(arg) = cmd.strip_prefix("input type:keyboard ") else {
+            return true;
+        };
+        if let Some(index) = arg.strip_prefix("xkb_switch_layout ") {
+            self.keymap_changes += 1;
+            self.switch_layout(index.parse().unwrap());
+            return true;
+        }
+        if let Some(layouts) = arg
+            .strip_prefix("xkb_layout '")
+            .map(|l| l.trim_end_matches('\''))
+        {
+            // sway compiles the new layouts against the stored variants.
+            let layouts: Vec<String> = layouts.split(',').map(String::from).collect();
+            let Some(names) = self.names_for(&layouts, &self.xkb_variants) else {
+                return false;
+            };
+            self.xkb_layouts = layouts;
+            self.apply_keymap(names);
+            return true;
+        }
+        if let Some(variants) = arg
+            .strip_prefix("xkb_variant '")
+            .map(|v| v.trim_end_matches('\''))
+        {
+            let variants: Vec<String> = variants.split(',').map(String::from).collect();
+            let Some(names) = self.names_for(&self.xkb_layouts, &variants) else {
+                return false;
+            };
+            self.xkb_variants = variants;
+            self.apply_keymap(names);
+            return true;
+        }
+        if !arg.starts_with("xkb_options ") {
+            return true;
+        }
+        let names = self
+            .names_for(&self.xkb_layouts, &self.xkb_variants)
+            .unwrap_or_default();
+        if names.is_empty() {
+            return true;
+        }
+        self.apply_keymap(names);
+        true
+    }
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &str, outputs: &str) -> FakeSway {
+    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
@@ -146,6 +236,11 @@ impl FakeSway {
             subscribers: Vec::new(),
             tree_requests: 0,
             output_requests: 0,
+            xkb_layouts: vec![String::from("us")],
+            xkb_variants: vec![String::new()],
+            rules: rules_from(rules),
+            keymap_changes: 0,
+            fenced_changes: 0,
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -163,11 +258,26 @@ impl FakeSway {
 
     /// Send a tick event to the daemon, as `swaymsg -t send_tick` does. The
     /// Regolith sway config sends `{"status": "reload_done"}` on every
-    /// config load.
+    /// config load. A reload resets the keyboards' keymap, as sway's reload
+    /// does when the config names no layouts.
     pub fn send_tick(&self, payload: &str) {
         let event = json!({"first": false, "payload": payload}).to_string();
         let mut state = self.state.lock().unwrap();
         assert!(!state.subscribers.is_empty(), "daemon has not subscribed");
+        if payload.contains("reload_done") {
+            let mut changed = Vec::new();
+            for kbd in state.keyboards() {
+                kbd["xkb_layout_names"] = json!(["English (US)"]);
+                kbd["xkb_active_layout_index"] = 0.into();
+                kbd["xkb_active_layout_name"] = "English (US)".into();
+                changed.push(kbd.clone());
+            }
+            state.keymap_changes += 1;
+            for kbd in changed {
+                let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
+                state.emit(INPUT_EVENT, "input", &event);
+            }
+        }
         state.emit(TICK_EVENT, "tick", &event);
     }
 
@@ -182,8 +292,27 @@ impl FakeSway {
 
     /// Switch the keyboards' layout the way the user's key binding does:
     /// in sway itself, not through a command from the daemon.
+    ///
+    /// The daemon takes the layout events that come before its fence tick
+    /// for the effects of its own commands, by design, so the switch is
+    /// made only once the source switcher has fenced every keymap change
+    /// sent so far: a user can't switch within that round trip.
     pub fn user_switch(&self, index: usize) {
-        self.state.lock().unwrap().switch_layout(index);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.fenced_changes == state.keymap_changes {
+                state.switch_layout(index);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not fence its keymap changes; sway got {:?}",
+                self.commands()
+            );
+            drop(state);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Focus window `id`, or close it, as sway reports it.
@@ -208,6 +337,9 @@ impl FakeSway {
     pub fn add_input(&self, device: Value) {
         let mut state = self.state.lock().unwrap();
         state.inputs.as_array_mut().unwrap().push(device.clone());
+        if device["type"] == "keyboard" {
+            state.keymap_changes += 1;
+        }
         let event = json!({"change": "added", "input": device}).to_string();
         state.emit(INPUT_EVENT, "input", &event);
     }
@@ -360,8 +492,12 @@ fn serve(
         let reply = match kind {
             RUN_COMMAND => {
                 recorded.lock().unwrap().push(payload.clone());
-                state.run(&payload);
-                r#"[{"success": true}]"#.to_string()
+                let ok = state.run(&payload);
+                if ok {
+                    r#"[{"success": true}]"#.to_string()
+                } else {
+                    r#"[{"success": false, "error": "keymap refused"}]"#.to_string()
+                }
             }
             SUBSCRIBE => {
                 let events: Vec<String> = serde_json::from_str(&payload).unwrap();
@@ -372,6 +508,9 @@ fn serve(
                 r#"{"success": true}"#.to_string()
             }
             SEND_TICK => {
+                if payload.starts_with(SWITCHER_FENCE) {
+                    state.fenced_changes = state.keymap_changes;
+                }
                 let event = json!({"first": false, "payload": payload}).to_string();
                 state.emit(TICK_EVENT, "tick", &event);
                 r#"{"success": true}"#.to_string()
@@ -516,14 +655,22 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, None)
+        Daemon::spawn(name, keyfile, inputs, outputs, None, None, Rules::default())
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
     /// `PATH` and a private bus for them, so that the session's own IBus,
     /// if any, is left alone.
     pub fn start_with_ibus(name: &str, keyfile: &str, ibus: Ibus) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, INPUTS, OUTPUTS, Some(ibus), None, None)
+        Daemon::spawn(
+            name,
+            keyfile,
+            INPUTS,
+            OUTPUTS,
+            Some(ibus),
+            None,
+            Rules::default(),
+        )
     }
 
     /// Like `start_with_inputs`, with the daemon on the session bus `bus`
@@ -535,15 +682,28 @@ impl Daemon {
         bus: &SessionBus,
         xkb_rules: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(
-            name,
-            keyfile,
-            inputs,
-            OUTPUTS,
-            None,
-            Some(bus),
-            Some(xkb_rules),
-        )
+        let rules = Rules {
+            daemon: Some(xkb_rules),
+            sway: Some(xkb_rules),
+        };
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, Some(bus), rules)
+    }
+
+    /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
+    /// `sway_rules` while the daemon finds no rules description: it can't
+    /// know the names sway reports in advance, as with the layouts
+    /// libxkbcommon names unlike their description.
+    pub fn start_with_unknown_names(
+        name: &str,
+        keyfile: &str,
+        inputs: &str,
+        sway_rules: &str,
+    ) -> (FakeSway, Daemon) {
+        let rules = Rules {
+            daemon: None,
+            sway: Some(sway_rules),
+        };
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, None, rules)
     }
 
     fn spawn(
@@ -553,7 +713,7 @@ impl Daemon {
         outputs: &str,
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
-        xkb_rules: Option<&str>,
+        rules: Rules,
     ) -> (FakeSway, Daemon) {
         let dir = std::env::temp_dir().join(format!("inputd-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -562,7 +722,7 @@ impl Daemon {
         fs::write(settings_dir.join("keyfile"), keyfile).unwrap();
         let rules_dir = dir.join("xkb/rules");
         fs::create_dir_all(&rules_dir).unwrap();
-        if let Some(xml) = xkb_rules {
+        if let Some(xml) = rules.daemon {
             fs::write(rules_dir.join("evdev.xml"), xml).unwrap();
         }
         // Without a bus of their own, daemons get one that doesn't exist, so
@@ -574,7 +734,7 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs);
+        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
@@ -585,6 +745,11 @@ impl Daemon {
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("IBUS_COMPONENT_PATH", dir.join("ibus"))
             .env("RUST_LOG", "info")
+            // The locale's layout is kept in every keymap: the C locale's
+            // is us, whatever the session running the tests uses.
+            .env("LANG", "C.UTF-8")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
             .env_remove("DISPLAY");
         let trawl_calls = Arc::new(Mutex::new(Vec::new()));
         let bus = match ibus {
