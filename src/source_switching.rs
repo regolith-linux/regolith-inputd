@@ -646,14 +646,18 @@ impl Switcher {
                 self.keyboards.remove(&id);
             }
             InputChange::Added | InputChange::XkbKeymap => {
-                // Hotplug or a new keymap: sway may have reset layouts. One
-                // that comes while no fence is out isn't the daemon's: the
-                // keymap it sent may be gone.
-                if !self.fenced() && !is_virtual(&id) {
-                    self.sent = None;
+                // Hotplug or a new keymap: sway may have reset layouts. While
+                // a fence is out, its tick comes after this event (sway sends
+                // events in order) and re-asserts then: a keymap the daemon
+                // sent itself needs no fence of its own. Otherwise someone
+                // else changed the keymap: the one sent may be gone.
+                if !self.fenced() {
+                    if !is_virtual(&id) {
+                        self.sent = None;
+                    }
+                    self.send_fence();
                 }
                 self.keyboards.insert(id, Keyboard { names, index });
-                self.send_fence();
             }
             InputChange::XkbLayout => {
                 self.keyboards.insert(

@@ -356,6 +356,46 @@ fn user_switches_and_list_edits_are_announced() {
 }
 
 #[test]
+fn sources_beyond_one_keymap_are_switched_to_with_their_group() {
+    // With the locale layout (us, the C locale's) kept in every keymap, no
+    // keymap can hold all five: de, fr and de(nodeadkeys) leave a slot for
+    // it, us fills it, and the second fr starts a group of its own.
+    let (_bus, sway, daemon, client) = start(
+        "service-groups",
+        &keyfile(
+            "[('xkb', 'de'), ('xkb', 'fr'), ('xkb', 'de+nodeadkeys'), ('xkb', 'us'), \
+             ('xkb', 'fr')]",
+            "",
+        ),
+    );
+    let first = ["German", "French", "German (no dead keys)", "English (US)"];
+    let second = ["French", "English (US)"];
+    sway.wait_for_layout(&first, 0);
+    wait_for_current(&daemon, "uint32 0");
+    // The other group's keymap is loaded, with the locale layout appended.
+    client.activate(4).unwrap();
+    assert_eq!(daemon.gsettings_get(SOURCES, "current"), "uint32 4");
+    assert_eq!(client.marked(), Some(4));
+    sway.wait_for_layout(&second, 0);
+    // The locale layout's slot is no source's: a switch to it is not
+    // followed.
+    sway.user_switch(1);
+    client.pump(Duration::from_millis(500));
+    assert_eq!(sway.layouts(), (second.map(String::from).to_vec(), 1));
+    assert_eq!(daemon.gsettings_get(SOURCES, "current"), "uint32 4");
+    assert_eq!(client.marked(), Some(4));
+    // Back to the first group, and a user's switch within it.
+    client.activate(1).unwrap();
+    sway.wait_for_layout(&first, 1);
+    sway.user_switch(3);
+    wait_for_current(&daemon, "uint32 3");
+    assert_eq!(
+        daemon.gsettings_get(SOURCES, "mru-sources"),
+        "[('xkb', 'us'), ('xkb', 'fr'), ('xkb', 'de'), ('xkb', 'de+nodeadkeys')]"
+    );
+}
+
+#[test]
 fn unknown_indexes_and_properties_are_refused() {
     let (_bus, sway, _daemon, client) = start(
         "service-refuse",

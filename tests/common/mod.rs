@@ -76,7 +76,15 @@ struct State {
     /// rules don't know is refused whole, and a keymap keeps at most four
     /// layouts (the rest are ignored, successfully).
     rules: XkbRules,
+    /// How many keymap changes the clients were sent (a new keymap, a
+    /// keyboard plugged in, a layout switch the daemon asked for), and how
+    /// many of them came before the source switcher's latest fence tick.
+    keymap_changes: u64,
+    fenced_changes: u64,
 }
+
+/// The payload prefix of the source switcher's fence ticks.
+const SWITCHER_FENCE: &str = "regolith-inputd:sources:";
 
 /// The XKB rules description (evdev.xml) the daemon finds on the system,
 /// and the one the stand-in sway checks and names keymaps with; none for
@@ -160,6 +168,7 @@ impl State {
             kbd["xkb_active_layout_name"] = names[0].clone().into();
             changed.push(kbd.clone());
         }
+        self.keymap_changes += 1;
         for kbd in changed {
             let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
             self.emit(INPUT_EVENT, "input", &event);
@@ -173,6 +182,7 @@ impl State {
             return true;
         };
         if let Some(index) = arg.strip_prefix("xkb_switch_layout ") {
+            self.keymap_changes += 1;
             self.switch_layout(index.parse().unwrap());
             return true;
         }
@@ -229,6 +239,8 @@ impl FakeSway {
             xkb_layouts: vec![String::from("us")],
             xkb_variants: vec![String::new()],
             rules: rules_from(rules),
+            keymap_changes: 0,
+            fenced_changes: 0,
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -260,6 +272,7 @@ impl FakeSway {
                 kbd["xkb_active_layout_name"] = "English (US)".into();
                 changed.push(kbd.clone());
             }
+            state.keymap_changes += 1;
             for kbd in changed {
                 let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
                 state.emit(INPUT_EVENT, "input", &event);
@@ -279,8 +292,27 @@ impl FakeSway {
 
     /// Switch the keyboards' layout the way the user's key binding does:
     /// in sway itself, not through a command from the daemon.
+    ///
+    /// The daemon takes the layout events that come before its fence tick
+    /// for the effects of its own commands, by design, so the switch is
+    /// made only once the source switcher has fenced every keymap change
+    /// sent so far: a user can't switch within that round trip.
     pub fn user_switch(&self, index: usize) {
-        self.state.lock().unwrap().switch_layout(index);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.fenced_changes == state.keymap_changes {
+                state.switch_layout(index);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not fence its keymap changes; sway got {:?}",
+                self.commands()
+            );
+            drop(state);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Focus window `id`, or close it, as sway reports it.
@@ -305,6 +337,9 @@ impl FakeSway {
     pub fn add_input(&self, device: Value) {
         let mut state = self.state.lock().unwrap();
         state.inputs.as_array_mut().unwrap().push(device.clone());
+        if device["type"] == "keyboard" {
+            state.keymap_changes += 1;
+        }
         let event = json!({"change": "added", "input": device}).to_string();
         state.emit(INPUT_EVENT, "input", &event);
     }
@@ -473,6 +508,9 @@ fn serve(
                 r#"{"success": true}"#.to_string()
             }
             SEND_TICK => {
+                if payload.starts_with(SWITCHER_FENCE) {
+                    state.fenced_changes = state.keymap_changes;
+                }
                 let event = json!({"first": false, "payload": payload}).to_string();
                 state.emit(TICK_EVENT, "tick", &event);
                 r#"{"success": true}"#.to_string()
