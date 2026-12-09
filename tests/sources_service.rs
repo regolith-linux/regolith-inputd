@@ -338,9 +338,9 @@ fn user_switches_and_list_edits_are_announced() {
     daemon.gsettings_set(
         SOURCES,
         "sources",
-        "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]",
+        "[('xkb', 'us'), ('xkb', 'fr'), ('xkb', 'de')]",
     );
-    sway.wait_for_layout(&["fr", "us", "de"], 2);
+    sway.wait_for_layout(&["us", "fr", "de"], 2);
     client.wait_changed(seen);
     assert_eq!(client.marked(), Some(2));
     wait_for_current(&daemon, "uint32 2");

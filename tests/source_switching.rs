@@ -134,28 +134,82 @@ fn list_edits_keep_the_current_source_at_its_new_position() {
         &keyfile("[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr')]", ""),
     );
     sway.wait_for_layout(&["us", "de", "fr"], 0);
+    sway.user_switch(2);
+    wait_for_mru(&daemon, "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]");
     sway.user_switch(1);
-    wait_for_mru(&daemon, "[('xkb', 'de'), ('xkb', 'us'), ('xkb', 'fr')]");
-    // Moved and joined by a new source: de stays current.
+    wait_for_mru(&daemon, "[('xkb', 'de'), ('xkb', 'fr'), ('xkb', 'us')]");
+    // Moved and joined by a new source, below the first one: de stays
+    // current.
     daemon.gsettings_set(
         SOURCES,
         "sources",
-        "[('xkb', 'ru'), ('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]",
+        "[('xkb', 'us'), ('xkb', 'ru'), ('xkb', 'fr'), ('xkb', 'de')]",
     );
-    sway.wait_for_layout(&["ru", "fr", "us", "de"], 3);
-    assert_stays(&sway, &["ru", "fr", "us", "de"], 3);
+    sway.wait_for_layout(&["us", "ru", "fr", "de"], 3);
+    assert_stays(&sway, &["us", "ru", "fr", "de"], 3);
     // Removed: the most recently used source still listed takes over.
     daemon.gsettings_set(
         SOURCES,
         "sources",
-        "[('xkb', 'ru'), ('xkb', 'fr'), ('xkb', 'us')]",
+        "[('xkb', 'us'), ('xkb', 'ru'), ('xkb', 'fr')]",
     );
-    sway.wait_for_layout(&["ru", "fr", "us"], 2);
-    assert_stays(&sway, &["ru", "fr", "us"], 2);
+    sway.wait_for_layout(&["us", "ru", "fr"], 2);
+    assert_stays(&sway, &["us", "ru", "fr"], 2);
     // The next user switch writes the history in the new list's terms:
     // chosen sources first, the never-chosen ones in list order.
     sway.user_switch(1);
-    wait_for_mru(&daemon, "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'ru')]");
+    wait_for_mru(&daemon, "[('xkb', 'ru'), ('xkb', 'fr'), ('xkb', 'us')]");
+}
+
+#[test]
+fn a_source_moved_to_the_top_becomes_current() {
+    // A user who never switched adds es in Settings, which then records the
+    // old list as the history, and moves es to the top.
+    let (sway, daemon) = start("mru-top", &keyfile("[('xkb', 'us')]", ""));
+    sway.wait_for_layout(&["us"], 0);
+    daemon.gsettings_set(SOURCES, "sources", "[('xkb', 'us'), ('xkb', 'es')]");
+    daemon.gsettings_set(SOURCES, "mru-sources", "[('xkb', 'us')]");
+    sway.wait_for_layout(&["us", "es"], 0);
+    assert_stays(&sway, &["us", "es"], 0);
+    daemon.gsettings_set(SOURCES, "sources", "[('xkb', 'es'), ('xkb', 'us')]");
+    sway.wait_for_layout(&["es", "us"], 0);
+    assert_stays(&sway, &["es", "us"], 0);
+    wait_for_current(&daemon, "uint32 0");
+    // Recorded as chosen: the next login starts on es.
+    wait_for_mru(&daemon, "[('xkb', 'es'), ('xkb', 'us')]");
+}
+
+#[test]
+fn a_source_moved_to_the_top_replaces_a_chosen_one() {
+    let (sway, daemon) = start(
+        "mru-top-chosen",
+        &keyfile("[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr')]", ""),
+    );
+    sway.wait_for_layout(&["us", "de", "fr"], 0);
+    sway.user_switch(1);
+    wait_for_mru(&daemon, "[('xkb', 'de'), ('xkb', 'us'), ('xkb', 'fr')]");
+    daemon.gsettings_set(
+        SOURCES,
+        "sources",
+        "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]",
+    );
+    sway.wait_for_layout(&["fr", "us", "de"], 0);
+    assert_stays(&sway, &["fr", "us", "de"], 0);
+    wait_for_mru(&daemon, "[('xkb', 'fr'), ('xkb', 'de'), ('xkb', 'us')]");
+}
+
+#[test]
+fn removing_the_first_source_keeps_the_most_recent_one() {
+    let (sway, daemon) = start(
+        "mru-drop-first",
+        &keyfile("[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'fr')]", ""),
+    );
+    sway.wait_for_layout(&["us", "de", "fr"], 0);
+    sway.user_switch(2);
+    wait_for_mru(&daemon, "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de')]");
+    daemon.gsettings_set(SOURCES, "sources", "[('xkb', 'de'), ('xkb', 'fr')]");
+    sway.wait_for_layout(&["de", "fr"], 1);
+    assert_stays(&sway, &["de", "fr"], 1);
 }
 
 #[test]
@@ -250,47 +304,48 @@ fn startup_takes_the_first_entry_of_the_most_recent_source() {
 
 #[test]
 fn list_edits_take_the_first_entry_of_a_repeated_source() {
+    // gb stays first throughout: a source put above it would become current.
     let (sway, daemon) = start(
         "dup-edit",
         &keyfile(
-            "[('xkb', 'us'), ('xkb', 'de'), ('xkb', 'us')]",
+            "[('xkb', 'gb'), ('xkb', 'us'), ('xkb', 'de'), ('xkb', 'us')]",
             "per-window=true\n",
         ),
     );
-    sway.wait_for_layout(&["us", "de", "us"], 0);
+    sway.wait_for_layout(&["gb", "us", "de", "us"], 0);
     // Window 1 on the second us, window 2 on de.
     sway.window_event("focus", 1);
+    sway.user_switch(3);
+    wait_for_current(&daemon, "uint32 3");
+    sway.window_event("focus", 2);
+    sway.wait_for_layout(&["gb", "us", "de", "us"], 0);
     sway.user_switch(2);
     wait_for_current(&daemon, "uint32 2");
-    sway.window_event("focus", 2);
-    sway.wait_for_layout(&["us", "de", "us"], 0);
-    sway.user_switch(1);
-    wait_for_current(&daemon, "uint32 1");
     // de, current, follows to its new position; window 1's us goes to the
     // first us, as in GNOME Shell.
     daemon.gsettings_set(
         SOURCES,
         "sources",
-        "[('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de'), ('xkb', 'us')]",
+        "[('xkb', 'gb'), ('xkb', 'fr'), ('xkb', 'us'), ('xkb', 'de'), ('xkb', 'us')]",
     );
-    sway.wait_for_layout(&["fr", "us", "de", "us"], 2);
-    wait_for_current(&daemon, "uint32 2");
+    sway.wait_for_layout(&["gb", "fr", "us", "de", "us"], 3);
+    wait_for_current(&daemon, "uint32 3");
     sway.window_event("focus", 1);
-    sway.wait_for_layout(&["fr", "us", "de", "us"], 1);
-    wait_for_current(&daemon, "uint32 1");
+    sway.wait_for_layout(&["gb", "fr", "us", "de", "us"], 2);
+    wait_for_current(&daemon, "uint32 2");
     // The current entry, a repeated source, also goes to its first entry.
     sway.window_event("focus", 2);
-    sway.wait_for_layout(&["fr", "us", "de", "us"], 2);
-    sway.user_switch(3);
-    wait_for_current(&daemon, "uint32 3");
+    sway.wait_for_layout(&["gb", "fr", "us", "de", "us"], 3);
+    sway.user_switch(4);
+    wait_for_current(&daemon, "uint32 4");
     daemon.gsettings_set(
         SOURCES,
         "sources",
-        "[('xkb', 'de'), ('xkb', 'us'), ('xkb', 'us')]",
+        "[('xkb', 'gb'), ('xkb', 'de'), ('xkb', 'us'), ('xkb', 'us')]",
     );
-    sway.wait_for_layout(&["de", "us", "us"], 1);
-    wait_for_current(&daemon, "uint32 1");
-    assert_stays(&sway, &["de", "us", "us"], 1);
+    sway.wait_for_layout(&["gb", "de", "us", "us"], 2);
+    wait_for_current(&daemon, "uint32 2");
+    assert_stays(&sway, &["gb", "de", "us", "us"], 2);
 }
 
 #[test]

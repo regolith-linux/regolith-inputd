@@ -124,6 +124,16 @@ fn find_focused(n: &Node) -> Option<&Node> {
         .find_map(find_focused)
 }
 
+/// Whether an edit of the list from `old` to `new` put a source above the
+/// first one, which stays listed. Removing the first source doesn't count:
+/// the most recent source still listed takes over then.
+fn put_on_top(old: &[Source], new: &[Source]) -> bool {
+    match (old.first(), new.first()) {
+        (Some(was), Some(is)) => was != is && new.contains(was),
+        _ => false,
+    }
+}
+
 fn has_views(n: &Node) -> bool {
     n.nodes
         .iter()
@@ -322,6 +332,12 @@ impl Switcher {
     /// entry and the windows' entries follow their source to its first
     /// entry in the new list; a window whose source is gone gets the first
     /// entry when it is focused again.
+    ///
+    /// One exception: a source put above the first one, as Settings' "Move
+    /// up" does, becomes the current source and the most recent one. It is
+    /// how a user makes a source the default there, sway starts on the
+    /// first layout, and Settings records the old first source as the most
+    /// recent the first time the list is edited.
     fn sources_changed(&mut self) {
         let old = std::mem::take(&mut self.sources);
         let current = self.current.take().and_then(|i| old.get(i).cloned());
@@ -334,6 +350,12 @@ impl Switcher {
         }
         let history = std::mem::take(&mut self.recent);
         self.set_recent(history);
+        if put_on_top(&old, &self.sources) {
+            info!("{:?} was put first, making it current", self.sources[0]);
+            self.activate(0, true);
+            self.send_fence();
+            return;
+        }
         let keep = current.and_then(|s| self.index_of(&s));
         let fallback = || match self.recent.first() {
             Some(s) => self.index_of(s),
@@ -603,4 +625,41 @@ pub fn start() {
     s.startup();
     s.publish();
     s.settings.apply();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{put_on_top, Source};
+
+    fn list(ids: &[&str]) -> Vec<Source> {
+        ids.iter()
+            .map(|id| ("xkb".to_string(), id.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_source_moved_or_added_above_the_first_is_put_on_top() {
+        assert!(put_on_top(&list(&["us", "es"]), &list(&["es", "us"])));
+        assert!(put_on_top(
+            &list(&["us", "es", "de"]),
+            &list(&["de", "us", "es"])
+        ));
+        assert!(put_on_top(&list(&["us"]), &list(&["ru", "us"])));
+    }
+
+    #[test]
+    fn other_edits_leave_the_first_source_alone() {
+        // Added below, moved below the first, or reordered below it.
+        assert!(!put_on_top(&list(&["us"]), &list(&["us", "es"])));
+        assert!(!put_on_top(
+            &list(&["us", "es", "de"]),
+            &list(&["us", "de", "es"])
+        ));
+        // The first source removed: the most recent one takes over.
+        assert!(!put_on_top(&list(&["us", "es"]), &list(&["es"])));
+        assert!(!put_on_top(&list(&["us", "es"]), &list(&["de", "es"])));
+        // From or to an empty list.
+        assert!(!put_on_top(&list(&[]), &list(&["es", "us"])));
+        assert!(!put_on_top(&list(&["us"]), &list(&[])));
+    }
 }
