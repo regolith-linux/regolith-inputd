@@ -1,12 +1,8 @@
-use crate::InputHandler;
+use crate::{sway, utils, InputHandler};
 use gio::{prelude::SettingsExtManual, Settings};
 use log::{debug, info, warn};
 use serde_json::Value;
-use std::env;
 use std::error::Error;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use swayipc::{CommandType, Connection as SwayConnection, Input, MAGIC};
 
 /// The Typing features of Settings > Accessibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,32 +145,12 @@ fn sway_has_a11y_options(inputs: &Value) -> Option<bool> {
     Some(keyboards.any(|keyboard| keyboard.get("sticky_keys").is_some()))
 }
 
-/// sway's `get_inputs` reply, untyped: swayipc's `Input` drops the fields it
-/// doesn't know about.
-fn get_inputs_json() -> Result<Value, Box<dyn Error>> {
-    let socket = env::var_os("I3SOCK")
-        .or_else(|| env::var_os("SWAYSOCK"))
-        .ok_or("SWAYSOCK is not set")?;
-    let mut stream = UnixStream::connect(socket)?;
-    stream.write_all(&CommandType::GetInputs.encode())?;
-    let mut header = [0u8; 14];
-    stream.read_exact(&mut header)?;
-    if header[..6] != MAGIC {
-        return Err("invalid reply from sway".into());
-    }
-    let len = u32::from_ne_bytes(header[6..10].try_into()?) as usize;
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
-    Ok(serde_json::from_slice(&payload)?)
-}
-
 /// Mirrors GNOME's keyboard accessibility settings (the Typing section of
 /// Settings > Accessibility: sticky keys, slow keys, bounce keys and mouse
 /// keys) to sway's keyboard accessibility options, when the running sway
 /// has them.
 pub struct A11yKeyboardHandler {
     settings: Settings,
-    sway_connection: SwayConnection,
     support: Support,
     /// Features the daemon has set in sway. A feature that is off in GNOME
     /// and was never set is left as the user's sway config has it.
@@ -184,10 +160,8 @@ pub struct A11yKeyboardHandler {
 impl A11yKeyboardHandler {
     pub fn new() -> A11yKeyboardHandler {
         let settings = Settings::new("org.gnome.desktop.a11y.keyboard");
-        let sway_connection = SwayConnection::new().unwrap();
         A11yKeyboardHandler {
             settings,
-            sway_connection,
             support: Support::Unknown,
             applied: [false; 4],
         }
@@ -195,7 +169,7 @@ impl A11yKeyboardHandler {
 
     fn sway_supports_a11y(&mut self) -> bool {
         if self.support == Support::Unknown {
-            match get_inputs_json().map(|inputs| sway_has_a11y_options(&inputs)) {
+            match utils::get_inputs_json().map(|inputs| sway_has_a11y_options(&inputs.into())) {
                 Ok(Some(true)) => self.support = Support::Yes,
                 Ok(Some(false)) => {
                     info!("sway has no keyboard accessibility options, the Typing settings are not applied");
@@ -231,7 +205,7 @@ impl A11yKeyboardHandler {
         for feature in features {
             for cmd in settings.commands(feature) {
                 info!("{cmd}");
-                for outcome in self.sway_connection.run_command(&cmd)? {
+                for outcome in sway::run_command(&cmd)? {
                     if let Err(e) = outcome {
                         warn!("{cmd}: {e}");
                     }
@@ -260,14 +234,13 @@ impl InputHandler for A11yKeyboardHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut SwayConnection {
-        &mut self.sway_connection
+    fn reset(&mut self) {
+        // A new sway may have the options or not, and has none of them set.
+        self.support = Support::Unknown;
+        self.applied = [false; 4];
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply_features(&FEATURES)
-    }
-    fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>> {
-        Ok(())
     }
 }
 
