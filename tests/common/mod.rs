@@ -20,9 +20,13 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_CONFIG: u32 = 9;
 const SEND_TICK: u32 = 10;
+const GET_BINDING_STATE: u32 = 12;
 const GET_INPUTS: u32 = 100;
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
+const MODE_EVENT: u32 = 0x8000_0002;
 const WINDOW_EVENT: u32 = 0x8000_0003;
 const TICK_EVENT: u32 = 0x8000_0007;
 const INPUT_EVENT: u32 = 0x8000_0015;
@@ -62,6 +66,10 @@ pub struct FakeSway {
 struct State {
     inputs: Value,
     outputs: Value,
+    /// The text of the configuration file, as `get_config` reports it.
+    config: String,
+    /// The binding mode sway is in.
+    mode: String,
     /// Subscribed clients, with the events they subscribed to.
     subscribers: Vec<(UnixStream, Vec<String>)>,
     /// How many times a client asked for the tree.
@@ -226,13 +234,21 @@ impl State {
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
+    fn start(
+        socket: &Path,
+        inputs: &str,
+        outputs: &str,
+        config: &str,
+        rules: Option<&str>,
+    ) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
         let state = Arc::new(Mutex::new(State {
             inputs: serde_json::from_str(inputs).unwrap(),
             outputs: serde_json::from_str(outputs).unwrap(),
+            config: config.to_string(),
+            mode: String::from("default"),
             subscribers: Vec::new(),
             tree_requests: 0,
             output_requests: 0,
@@ -288,6 +304,22 @@ impl FakeSway {
         let mut state = self.state.lock().unwrap();
         state.outputs = serde_json::from_str(outputs).unwrap();
         state.emit(OUTPUT_EVENT, "output", r#"{"change": "unspecified"}"#);
+    }
+
+    /// Load the configuration again, as `swaymsg reload` does: sway drops the
+    /// bindings added at runtime and announces the reload.
+    pub fn reload(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.mode = String::from("default");
+        state.emit(WORKSPACE_EVENT, "workspace", r#"{"change": "reload"}"#);
+    }
+
+    /// Enter binding mode `mode`, as a binding with `mode <name>` does.
+    pub fn enter_mode(&self, mode: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.mode = mode.to_string();
+        let event = json!({"change": mode, "pango_markup": false}).to_string();
+        state.emit(MODE_EVENT, "mode", &event);
     }
 
     /// Switch the keyboards' layout the way the user's key binding does:
@@ -494,7 +526,9 @@ fn serve(
                 recorded.lock().unwrap().push(payload.clone());
                 let ok = state.run(&payload);
                 if ok {
-                    r#"[{"success": true}]"#.to_string()
+                    // One outcome for each command of the list.
+                    let outcomes = vec![json!({"success": true}); command_count(&payload)];
+                    Value::from(outcomes).to_string()
                 } else {
                     r#"[{"success": false, "error": "keymap refused"}]"#.to_string()
                 }
@@ -524,12 +558,33 @@ fn serve(
                 state.output_requests += 1;
                 state.outputs.to_string()
             }
+            GET_CONFIG => json!({ "config": state.config }).to_string(),
+            GET_BINDING_STATE => json!({ "name": state.mode }).to_string(),
             _ => "[]".to_string(),
         };
         if stream.write_all(&message(kind, &reply)).is_err() {
             return;
         }
     }
+}
+
+/// How many commands a command list holds: they are separated by `;` or
+/// `,` outside quotes.
+fn command_count(list: &str) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut count = 1;
+    for c in list.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' | '\'' if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            ';' | ',' if quote.is_none() => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// An IPC message: a reply, or an event to a subscribed client.
@@ -630,6 +685,36 @@ const FAKE_IBUS: [(&str, &str); 4] = [
     ("ibus-x11", "echo \"xim $$ $*\" >>\"$D/ibus.log\"\n"),
 ];
 
+/// The system's XKB data.
+const SYSTEM_XKB: &str = "/usr/share/X11/xkb";
+
+/// Give the test's XKB root `root` the system's XKB data, except for the
+/// rules descriptions (`rules/*.xml`): libxkbcommon reads the same
+/// `XKB_CONFIG_ROOT` as the daemon, and compiles keymaps from it, while the
+/// rules description stays the test's own, or none.
+fn link_system_xkb(root: &Path) {
+    let system = Path::new(SYSTEM_XKB);
+    let Ok(entries) = fs::read_dir(system) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name != "rules" {
+            let _ = std::os::unix::fs::symlink(entry.path(), root.join(&name));
+        }
+    }
+    let Ok(rules) = fs::read_dir(system.join("rules")) else {
+        return;
+    };
+    for entry in rules.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "xml") {
+            continue;
+        }
+        let _ = std::os::unix::fs::symlink(&path, root.join("rules").join(entry.file_name()));
+    }
+}
+
 impl Daemon {
     /// Whether the daemon process is still running.
     pub fn is_running(&mut self) -> bool {
@@ -655,7 +740,16 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, Rules::default())
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            outputs,
+            "",
+            None,
+            None,
+            Rules::default(),
+        )
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
@@ -667,6 +761,7 @@ impl Daemon {
             keyfile,
             INPUTS,
             OUTPUTS,
+            "",
             Some(ibus),
             None,
             Rules::default(),
@@ -686,7 +781,7 @@ impl Daemon {
             daemon: Some(xkb_rules),
             sway: Some(xkb_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, Some(bus), rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, Some(bus), rules)
     }
 
     /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
@@ -703,14 +798,37 @@ impl Daemon {
             daemon: None,
             sway: Some(sway_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, None, rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, None, rules)
     }
 
+    /// Like `start_with_inputs`, with sway reporting `config` as the text
+    /// of its configuration file.
+    pub fn start_with_config(
+        name: &str,
+        keyfile: &str,
+        inputs: &str,
+        config: &str,
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            config,
+            None,
+            None,
+            Rules::default(),
+        )
+    }
+
+    // One argument per way a test can set the daemon up.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         keyfile: &str,
         inputs: &str,
         outputs: &str,
+        config: &str,
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         rules: Rules,
@@ -725,6 +843,7 @@ impl Daemon {
         if let Some(xml) = rules.daemon {
             fs::write(rules_dir.join("evdev.xml"), xml).unwrap();
         }
+        link_system_xkb(&dir.join("xkb"));
         // Without a bus of their own, daemons get one that doesn't exist, so
         // tests run from a desktop session leave its bus names alone. With
         // stand-in IBus programs, their private bus is the session bus.
@@ -734,7 +853,7 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
+        let sway = FakeSway::start(&socket, inputs, outputs, config, rules.sway);
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
