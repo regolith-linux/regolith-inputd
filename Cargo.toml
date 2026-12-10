@@ -15,3 +15,6 @@ quick-xml = "0.39"
 serde = "1.0.151"
 serde_json = "1.0.91"
 swayipc = "3.0.1"
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+xkbcommon = { version = "0.9", default-features = false }

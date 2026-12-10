@@ -24,6 +24,7 @@ const SEND_TICK: u32 = 10;
 const GET_INPUTS: u32 = 100;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
 const WINDOW_EVENT: u32 = 0x8000_0003;
+const BINDING_EVENT: u32 = 0x8000_0005;
 const TICK_EVENT: u32 = 0x8000_0007;
 const INPUT_EVENT: u32 = 0x8000_0015;
 
@@ -313,6 +314,19 @@ impl FakeSway {
             drop(state);
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Report that a key binding running `command` was pressed, as sway does
+    /// when it runs one.
+    pub fn binding_event(&self, command: &str) {
+        let binding = json!({
+            "command": command, "event_state_mask": [], "input_code": 0,
+            "symbol": null, "input_type": "keyboard",
+        });
+        let event = json!({"change": "run", "binding": binding}).to_string();
+        let mut state = self.state.lock().unwrap();
+        assert!(!state.subscribers.is_empty(), "daemon has not subscribed");
+        state.emit(BINDING_EVENT, "binding", &event);
     }
 
     /// Focus window `id`, or close it, as sway reports it.

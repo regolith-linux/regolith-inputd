@@ -1,7 +1,7 @@
 //! GNOME's input-source switching rules for sway.
 //!
 //! One owner on the GLib main loop holds the switching state. sway's window,
-//! workspace, input and tick events and the input-sources settings changes
+//! workspace, input, binding and tick events and the settings changes
 //! reach it as messages through one channel and are processed in order. A
 //! new engine list from IBus, which can change which sources count, what
 //! they apply and how they are labelled, reaches it on the same loop.
@@ -14,12 +14,23 @@
 //! after each message it announces a change of the listed sources or of the
 //! current source, and keeps the `current` key on the current source's
 //! position in the list. Others' writes to `current` are not followed.
+//!
+//! The switch shortcuts from Settings walk the sources in usage order, as
+//! the X11 session's switcher does: each press moves the selection, and the
+//! selected source takes effect when the shortcut's modifiers come up. sway
+//! reports the presses as binding events; the release comes from the
+//! compositor's keyboard (see [`crate::modifier_watch`]), on another socket.
+//! A fence sent once the release is seen orders the two: the walk ends when
+//! its tick arrives, after every press sway handled before the release.
 
 use crate::ibus_engines;
 use crate::input_sources::{self, effective_sources, EffectiveSource};
+use crate::modifier_watch::{ModifierWatch, Seen};
 use crate::sources_service::{self, Call, Entry};
+use crate::switch_keys::{Direction, SwitchKeys, Walk};
 use crate::utils;
 use crate::xkb_rules::XkbRules;
+use crate::{SwayReloadStatus, SwayReloadTick};
 use gio::prelude::*;
 use gio::{BusType, DBusConnection, DBusMethodInvocation, Settings};
 use glib::thread_guard::ThreadGuard;
@@ -30,7 +41,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -75,6 +86,8 @@ enum Msg {
     /// A call of the input-source service. It is answered on the thread
     /// that received it, which also runs the owner.
     Call(Call, ThreadGuard<DBusMethodInvocation>),
+    /// A switch shortcut changed in Settings.
+    Shortcut,
 }
 
 struct Keyboard {
@@ -131,6 +144,14 @@ struct Switcher {
     /// The current entry's position in `sources` and its source, as last
     /// announced. `current` is stored when either changes.
     published_current: Option<(u32, Source)>,
+    /// The switch shortcuts, when the keybindings schema is installed.
+    keys: Option<SwitchKeys>,
+    /// The switch-key gesture in progress.
+    walk: Option<Walk<Source>>,
+    /// The compositor's view of the keyboard modifiers, for the gestures.
+    watch: Option<ModifierWatch>,
+    /// The switcher itself, for the callbacks it registers.
+    this: Weak<RefCell<Switcher>>,
 }
 
 fn is_view(n: &Node) -> bool {
@@ -186,6 +207,10 @@ impl Switcher {
             bus: None,
             published: (Vec::new(), None),
             published_current: None,
+            keys: SwitchKeys::new(),
+            walk: None,
+            watch: None,
+            this: Weak::new(),
         }
     }
 
@@ -327,16 +352,21 @@ impl Switcher {
         self.recent = recent;
     }
 
-    /// The value `mru-sources` gets: every listed source once, the most
-    /// recently chosen first, then the never-chosen ones in list order.
-    fn history(&self) -> Vec<Source> {
-        let mut h = self.recent.clone();
+    /// Every listed source once in usage order: the most recently chosen
+    /// first, then the never-chosen ones in list order.
+    fn usage_order(&self) -> Vec<Source> {
+        let mut order = self.recent.clone();
         for s in &self.sources {
-            if !h.contains(s) {
-                h.push(s.clone());
+            if !order.contains(s) {
+                order.push(s.clone());
             }
         }
-        h
+        order
+    }
+
+    /// The value `mru-sources` gets: the sources in usage order.
+    fn history(&self) -> Vec<Source> {
+        self.usage_order()
     }
 
     fn startup(&mut self) {
@@ -356,6 +386,7 @@ impl Switcher {
         } else if configured {
             self.apply_default_layout();
         }
+        self.apply_keys(false);
     }
 
     fn query_focused(&mut self) -> Option<i64> {
@@ -465,6 +496,13 @@ impl Switcher {
         }
     }
 
+    fn save_history(&self) {
+        let v = self.history().to_variant();
+        if let Err(e) = self.settings.set_value("mru-sources", &v) {
+            warn!("{e}");
+        }
+    }
+
     /// Make the entry at layout index `index` the current one. Its source
     /// becomes the most recent, even when another entry of it was current.
     fn activate(&mut self, index: usize, interactive: bool) {
@@ -475,10 +513,7 @@ impl Switcher {
         self.recent.retain(|x| x != &s);
         self.recent.insert(0, s);
         if interactive {
-            let v = self.history().to_variant();
-            if let Err(e) = self.settings.set_value("mru-sources", &v) {
-                warn!("{e}");
-            }
+            self.save_history();
         }
         if self.per_window {
             if let Some(w) = self.focused {
@@ -532,6 +567,12 @@ impl Switcher {
         } else if configured {
             self.apply_default_layout();
         }
+        // A source that left the list leaves the recorded history too; other
+        // list edits don't touch it.
+        let saved: Vec<Source> = self.settings.get::<Vec<Source>>("mru-sources");
+        if saved.iter().any(|s| !self.sources.contains(s)) {
+            self.save_history();
+        }
         // The keymap event (or the fence) re-asserts once sway has the new list.
         self.send_fence();
     }
@@ -546,9 +587,172 @@ impl Switcher {
         }
     }
 
+    /// Bind the switch shortcuts as Settings has them.
+    fn apply_keys(&mut self, reinstall: bool) {
+        if let (Some(keys), Some(conn)) = (self.keys.as_mut(), self.conn.as_mut()) {
+            keys.apply(conn, reinstall);
+        }
+    }
+
+    /// Connect to the compositor for the switch-key gestures, and follow
+    /// what it sends on the main loop.
+    fn connect_watch(&mut self) -> bool {
+        if self.watch.is_some() {
+            return true;
+        }
+        let watch = match ModifierWatch::connect() {
+            Ok(w) => w,
+            Err(e) => {
+                info!("Switch shortcuts switch on press: no compositor keyboard to follow ({e})");
+                return false;
+            }
+        };
+        let this = self.this.clone();
+        let condition = glib::IOCondition::IN | glib::IOCondition::ERR | glib::IOCondition::HUP;
+        glib::unix_fd_add_local(watch.fd(), condition, move |_, _| {
+            let Some(sw) = this.upgrade() else {
+                return glib::Continue(false);
+            };
+            let mut s = sw.borrow_mut();
+            let alive = s.on_watch();
+            s.settle();
+            glib::Continue(alive)
+        });
+        self.watch = Some(watch);
+        true
+    }
+
+    /// Handle what the compositor sent; false once the connection is gone.
+    fn on_watch(&mut self) -> bool {
+        let Some(watch) = self.watch.as_mut() else {
+            return false;
+        };
+        let seen = match watch.dispatch() {
+            Ok(seen) => seen,
+            Err(e) => {
+                warn!("Lost the compositor connection for the switch shortcuts: {e}");
+                self.watch = None;
+                // Without the release, the gesture ends with what it has.
+                if self.walk.as_ref().is_some_and(|w| w.released.is_none()) {
+                    self.release_walk();
+                }
+                return false;
+            }
+        };
+        for event in seen {
+            let held = match &self.walk {
+                Some(walk) if walk.released.is_none() => walk.modifiers,
+                _ => continue,
+            };
+            match event {
+                Seen::Modifiers(mods) if mods & held != held => self.release_walk(),
+                Seen::Modifiers(_) => {}
+                Seen::Lost => {
+                    info!("Switch-key gesture cancelled: the keyboard focus moved");
+                    self.walk = None;
+                    self.hide_watch();
+                }
+            }
+        }
+        true
+    }
+
+    fn hide_watch(&mut self) {
+        if let Some(watch) = self.watch.as_mut() {
+            if let Err(e) = watch.hide() {
+                warn!("{e}");
+            }
+        }
+    }
+
+    fn show_watch(&mut self) -> bool {
+        if !self.connect_watch() {
+            return false;
+        }
+        match self.watch.as_mut().map(ModifierWatch::show) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                warn!("{e}");
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A press of a switch shortcut: start a walk or move its selection.
+    fn switch_key(&mut self, direction: Direction) {
+        let order = self.usage_order();
+        if let Some(walk) = self.walk.as_mut() {
+            walk.step(&order, direction);
+            debug!("Switch key selects {:?}", walk.selected());
+            return;
+        }
+        let Some(keys) = &self.keys else {
+            return;
+        };
+        let modifiers = keys.modifiers(direction);
+        let Some(walk) = Walk::start(&order, direction, modifiers) else {
+            debug!("Fewer than two input sources, nothing to switch to");
+            return;
+        };
+        debug!("Switch key selects {:?}", walk.selected());
+        self.walk = Some(walk);
+        // A shortcut without modifiers has nothing to hold.
+        if modifiers == 0 || !self.show_watch() {
+            self.release_walk();
+        }
+    }
+
+    /// The shortcut's modifiers came up. The focus goes back first, then a
+    /// fence makes sure every press sway saw before has been counted.
+    fn release_walk(&mut self) {
+        self.hide_watch();
+        self.send_fence();
+        let fence = self.fence_sent;
+        if let Some(walk) = self.walk.as_mut() {
+            walk.released = Some(fence);
+        }
+        self.finish_walk();
+    }
+
+    /// End a released walk once its fence came back: switch to the
+    /// selection, recorded as the user's choice.
+    fn finish_walk(&mut self) {
+        let ready = match &self.walk {
+            Some(Walk {
+                released: Some(fence),
+                ..
+            }) => self.fence_seen >= *fence,
+            _ => false,
+        };
+        if !ready {
+            return;
+        }
+        let Some(walk) = self.walk.take() else {
+            return;
+        };
+        let order = self.usage_order();
+        match walk.target(&order).and_then(|s| self.index_of(s)) {
+            Some(i) => {
+                info!("Switch shortcut chose {:?} at layout {i}", self.sources[i]);
+                // A keyboard that brings its own keymap (a virtual keyboard)
+                // changes its layouts without an input event: look again.
+                self.refresh_keyboards();
+                self.activate(i, true);
+            }
+            None => debug!("Switch-key gesture ends where it started"),
+        }
+    }
+
     fn per_window_changed(&mut self) {
         self.per_window = self.settings.boolean("per-window");
         self.windows.clear();
+    }
+
+    /// Store and announce what the last message changed.
+    fn settle(&mut self) {
+        self.publish();
+        self.settings.apply();
     }
 
     /// Announce a change of the listed entries or of the current source.
@@ -650,7 +854,21 @@ impl Switcher {
                             self.learn_sent_names();
                             self.reassert();
                         }
+                        self.finish_walk();
                     }
+                } else if !t.first {
+                    // A sway reload drops the bindings added at runtime.
+                    if let Ok(SwayReloadTick {
+                        status: SwayReloadStatus::ReloadDone,
+                    }) = serde_json::from_str(&t.payload)
+                    {
+                        self.apply_keys(true);
+                    }
+                }
+            }
+            Event::Binding(b) => {
+                if let Some(direction) = Direction::from_command(&b.binding.command) {
+                    self.switch_key(direction);
                 }
             }
             _ => {}
@@ -728,6 +946,7 @@ fn subscribe() -> Fallible<UnixStream> {
         EventType::Workspace,
         EventType::Input,
         EventType::Tick,
+        EventType::Binding,
     ])?;
     stream.write_all(&CommandType::Subscribe.encode_with(&events))?;
     let reply: Success = CommandType::Subscribe.decode(utils::receive_message(&mut stream)?)?;
@@ -801,11 +1020,19 @@ pub fn start() {
 
     // Settings changes join the same queue. The owner's own mru-sources write
     // emits "changed" too; only the keys it follows are queued.
+    let keys_tx = tx.clone();
     sw.borrow().settings.connect_changed(None, move |_, key| {
         if key == "sources" || key == "per-window" {
             let _ = tx.send(Msg::Setting(key.to_string()));
         }
     });
+    if let Some(keys) = sw.borrow().keys.as_ref() {
+        keys.settings().connect_changed(None, move |_, key| {
+            if key == Direction::Forward.key() || key == Direction::Backward.key() {
+                let _ = keys_tx.send(Msg::Shortcut);
+            }
+        });
+    }
 
     // Watch before the source list is first read, so that no engine list
     // IBus reports after that read is missed.
@@ -828,9 +1055,9 @@ pub fn start() {
             Msg::Setting(key) if key == "sources" => s.sources_changed(),
             Msg::Setting(_) => s.per_window_changed(),
             Msg::Call(call, invocation) => activated = s.on_call(call, invocation.into_inner()),
+            Msg::Shortcut => s.apply_keys(false),
         }
-        s.publish();
-        s.settings.apply();
+        s.settle();
         if let Some(invocation) = activated {
             // The caller finds the new source stored when the call returns.
             Settings::sync();
@@ -839,7 +1066,8 @@ pub fn start() {
         glib::Continue(true)
     });
     let mut s = sw.borrow_mut();
+    s.this = Rc::downgrade(&sw);
+    s.connect_watch();
     s.startup();
-    s.publish();
-    s.settings.apply();
+    s.settle();
 }
