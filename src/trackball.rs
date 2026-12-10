@@ -12,11 +12,13 @@ use crate::traits::{
     TRACKBALL_PROFILE,
 };
 use crate::utils;
+use crate::Message;
 use gio::{prelude::*, Settings, SettingsSchemaSource};
-use log::{error, info};
+use log::info;
 use serde_json::Value;
 use std::error::Error;
-use swayipc::{Connection as SwayConnection, Input};
+use std::sync::mpsc::Sender;
+use swayipc::Connection as SwayConnection;
 
 const TRACKBALL_SCHEMA: &str = "org.gnome.desktop.peripherals.trackball";
 const MOUSE_SCHEMA: &str = "org.gnome.desktop.peripherals.mouse";
@@ -211,34 +213,23 @@ impl InputHandler for TrackballHandler {
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply(Parts::ALL)
     }
-    fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>> {
-        Ok(())
-    }
     fn device_added(&mut self, device: &Value) -> Result<(), Box<dyn Error>> {
         let commands = self.commands(std::slice::from_ref(device), Parts::ALL);
-        // The event thread runs this; a connection of its own keeps it apart
-        // from commands a settings change may be sending at the same time.
-        utils::run_commands(&commands)?;
+        utils::run_command_list(&mut self.sway_connection, &commands)?;
         Ok(())
     }
 
-    fn monitor_gsettings_change(&mut self)
-    where
-        Self: 'static,
-    {
-        let ptr: *mut Self = self;
-        let apply = move |key: &str| unsafe {
-            if !ptr.is_null() {
-                if let Err(e) = (*ptr).apply_changes_sync(key) {
-                    error!("{e}");
-                }
-            }
-        };
-        self.settings
-            .connect_changed(None, move |_, key| apply(key));
+    fn monitor_gsettings_change(&self, index: usize, sender: Sender<Message>) {
+        let mouse_sender = sender.clone();
+        // The owner is gone only when the daemon is stopping.
+        self.settings.connect_changed(None, move |_, key| {
+            let _ = sender.send(Message::GSettingsChanged(index, key.to_string()));
+        });
         // A mouse profile can change what "default" means for trackballs.
         self.mouse_settings
-            .connect_changed(Some("accel-profile"), move |_, _| apply("accel-profile"));
+            .connect_changed(Some("accel-profile"), move |_, _| {
+                let _ = mouse_sender.send(Message::GSettingsChanged(index, "accel-profile".into()));
+            });
     }
 }
 

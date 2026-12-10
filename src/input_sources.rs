@@ -4,15 +4,17 @@ pub(crate) use crate::ibus_engines::DEFAULT_LAYOUT;
 use crate::input_method::InputMethod;
 use crate::quoting::{sway_argument, Unquotable};
 use crate::xkb_rules::XkbRules;
-use crate::InputHandler;
+use crate::{InputHandler, Message};
 use gio::prelude::{SettingsExt, SettingsExtManual};
 use gio::Settings;
-use log::{error, info, warn};
+use log::{info, warn};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 use swayipc::Connection as SwayConnection;
 
@@ -396,8 +398,9 @@ pub struct InputSourcesHandler {
     input_method: InputMethod,
     /// The `sources` value last applied, and what it gave.
     applied: (Vec<(String, String)>, Vec<EffectiveSource>),
-    /// New engine lists from IBus, until the handler follows them.
-    engine_lists: Option<glib::Receiver<()>>,
+    /// New engine lists from IBus, until the owner of the handlers is told
+    /// about them.
+    engine_lists: Cell<Option<glib::Receiver<()>>>,
 }
 impl InputSourcesHandler {
     pub fn new() -> InputSourcesHandler {
@@ -405,7 +408,7 @@ impl InputSourcesHandler {
         let sway_connection = SwayConnection::new().unwrap();
         // Watch before the first list is applied: an engine list IBus
         // reports from now on is followed.
-        let engine_lists = Some(ibus_engines::watch());
+        let engine_lists = Cell::new(Some(ibus_engines::watch()));
         InputSourcesHandler {
             settings,
             sway_connection,
@@ -504,29 +507,21 @@ impl InputHandler for InputSourcesHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sync_gsettings(&mut self, input: &swayipc::Input) -> Result<(), Box<dyn Error>> {
-        info!("xkb_layout: {}", input.xkb_layout_names[0]);
-        Ok(())
-    }
     fn sway_connection(&mut self) -> &mut swayipc::Connection {
         &mut self.sway_connection
     }
-    fn monitor_gsettings_change(&mut self)
-    where
-        Self: 'static,
-    {
-        let ptr: *mut Self = self;
-        self.settings().connect_changed(None, move |_, key| unsafe {
-            if let Err(e) = (*ptr).apply_changes_sync(key) {
-                error!("{e}");
-            }
+    fn engine_list_changed(&mut self) -> Result<(), Box<dyn Error>> {
+        self.follow_engine_list()
+    }
+    fn monitor_gsettings_change(&self, index: usize, sender: Sender<Message>) {
+        let settings_sender = sender.clone();
+        self.settings().connect_changed(None, move |_, key| {
+            // The owner is gone only when the daemon is stopping.
+            let _ = settings_sender.send(Message::GSettingsChanged(index, key.to_string()));
         });
         if let Some(engine_lists) = self.engine_lists.take() {
             engine_lists.attach(None, move |()| {
-                if let Err(e) = unsafe { (*ptr).follow_engine_list() } {
-                    error!("{e}");
-                }
-                glib::Continue(true)
+                glib::Continue(sender.send(Message::EngineListChanged(index)).is_ok())
             });
         }
     }
