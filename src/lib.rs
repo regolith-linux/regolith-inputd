@@ -1,15 +1,18 @@
 mod a11y;
 mod cursor;
+mod gtk_key_names;
 mod ibus_engines;
 mod input_method;
 mod input_sources;
 mod keyboard;
+mod modifier_watch;
 mod mouse;
 mod quoting;
 mod shell;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;
+mod switch_keys;
 mod touchpad;
 mod touchscreen;
 mod trackball;
@@ -57,7 +60,7 @@ pub struct SettingsManager {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-enum SwayReloadStatus {
+pub(crate) enum SwayReloadStatus {
     #[serde(rename = "reload_pending")]
     ReloadPending,
     #[serde(rename = "reload_done")]
@@ -65,8 +68,8 @@ enum SwayReloadStatus {
 }
 
 #[derive(Deserialize, Debug)]
-struct SwayReloadTick {
-    status: SwayReloadStatus,
+pub(crate) struct SwayReloadTick {
+    pub(crate) status: SwayReloadStatus,
 }
 // Method Implementations
 impl SettingsManager {
