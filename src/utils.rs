@@ -1,36 +1,16 @@
 use log::{error, info, warn};
-use serde::Deserialize;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::{error::Error, fmt::Display, thread, time::Duration};
+use std::{fmt::Display, thread, time::Duration};
 use swayipc::{
-    CommandType, Connection as SwayConnection, Error as SwayError, EventType, Fallible, Input,
-    TickEvent, MAGIC,
+    CommandType, Connection as SwayConnection, Error as SwayError, Fallible, Input, Success, MAGIC,
 };
 
-use crate::HandlerList;
-
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
 const TICK_EVENT: u32 = 0x8000_0007;
 const INPUT_EVENT: u32 = 0x8000_0015;
-
-pub fn sync_input_gsettings<'a>(
-    handlers_sref: &'a mut HandlerList,
-    input: &Input,
-) -> Result<(), Box<dyn Error + 'a>> {
-    let input_type = input.input_type.clone();
-    let handler_index = match input_type.as_ref() {
-        "pointer" => 0,
-        "keyboard" => 1,
-        "touchpad" => 2,
-        _ => return Err("Incompatible input type".into()),
-    };
-    info!("Recieved Sway InputEvent for {}", input.input_type);
-    let mut handlers_lock = handlers_sref.lock()?;
-    handlers_lock[handler_index].sync_gsettings_sync(input)?;
-    Ok(())
-}
 
 /// Read one whole sway IPC message: its type and its payload. The payload is
 /// read in full before it is decoded, so one that doesn't decode never
@@ -121,53 +101,57 @@ pub fn run_commands(commands: &[String]) -> Fallible<()> {
     run_command_list(&mut SwayConnection::new()?, commands)
 }
 
-/// The sway events the daemon follows.
+/// An event from sway, as far as the daemon cares.
 pub enum SwayEvent {
-    /// An input device changed; `input` is its GET_INPUTS object.
-    Input {
-        change: String,
-        input: Value,
-    },
-    Tick(TickEvent),
+    /// An input device was configured. What the event reports isn't kept:
+    /// by the time it is read it may be out of date.
+    Input,
+    /// An input device was added; its GET_INPUTS object.
+    DeviceAdded(Value),
+    /// An input device was removed.
+    DeviceRemoved,
     /// Outputs were connected, disconnected or changed.
     Output,
+    /// A tick sent with `swaymsg -t send_tick`, with its payload.
+    Tick(String),
+    /// sway loaded its configuration again.
+    WorkspaceReload,
+    Other,
 }
 
-#[derive(Deserialize)]
-struct RawInputEvent {
-    change: String,
-    input: Value,
-}
-
-/// Subscribe to input, tick and output events. The stream is read by hand:
-/// swayipc has no output event, and its typed input events require
-/// vendor/product ids.
-pub fn subscribe_events() -> Fallible<UnixStream> {
+/// sway's input, output, tick and workspace events. Subscribed to over a
+/// connection of its own, so that input events swayipc's `Input` can't
+/// decode (devices without vendor or product ids) still get through.
+pub fn subscribe_to_events() -> Fallible<impl Iterator<Item = Fallible<SwayEvent>>> {
+    let events = r#"["input", "output", "tick", "workspace"]"#;
     let mut stream: UnixStream = SwayConnection::new()?.into();
-    let events = serde_json::to_string(&[
-        serde_json::to_value(EventType::Input)?,
-        serde_json::to_value(EventType::Tick)?,
-        Value::from("output"),
-    ])?;
-    stream.write_all(&CommandType::Subscribe.encode_with(&events))?;
-    let reply: Value = CommandType::Subscribe.decode(receive_message(&mut stream)?)?;
-    if reply["success"] != true {
-        return Err(SwayError::SubscriptionFailed(events));
+    stream.write_all(&CommandType::Subscribe.encode_with(events))?;
+    let reply: Success = CommandType::Subscribe.decode(receive_message(&mut stream)?)?;
+    if !reply.success {
+        return Err(SwayError::SubscriptionFailed(events.to_string()));
     }
-    Ok(stream)
+    Ok(std::iter::from_fn(move || {
+        Some(receive_message(&mut stream).map(|(kind, payload)| decode_event(kind, &payload)))
+    }))
 }
 
-/// Decode a message read from a [`subscribe_events`] stream.
-pub fn decode_event((kind, payload): (u32, Vec<u8>)) -> Fallible<SwayEvent> {
-    Ok(match kind {
-        INPUT_EVENT => {
-            let RawInputEvent { change, input } = serde_json::from_slice(&payload)?;
-            SwayEvent::Input { change, input }
+fn decode_event(kind: u32, payload: &[u8]) -> SwayEvent {
+    let mut payload: Value = serde_json::from_slice(payload).unwrap_or_default();
+    match kind {
+        INPUT_EVENT if payload["change"] == "added" => {
+            SwayEvent::DeviceAdded(payload["input"].take())
         }
-        TICK_EVENT => SwayEvent::Tick(serde_json::from_slice(&payload)?),
+        INPUT_EVENT if payload["change"] == "removed" => SwayEvent::DeviceRemoved,
+        INPUT_EVENT => SwayEvent::Input,
         OUTPUT_EVENT => SwayEvent::Output,
-        _ => return Err(SwayError::UnimplementedEvent(kind & 0x7fff_ffff, payload)),
-    })
+        // The tick sent to every new subscriber is no reload.
+        TICK_EVENT if payload["first"] == false => match payload["payload"].as_str() {
+            Some(tick) => SwayEvent::Tick(tick.to_string()),
+            None => SwayEvent::Other,
+        },
+        WORKSPACE_EVENT if payload["change"] == "reload" => SwayEvent::WorkspaceReload,
+        _ => SwayEvent::Other,
+    }
 }
 
 pub fn retry_action<F, T, E>(action: F, max_retry: usize, duration_before_retry: Duration) -> T

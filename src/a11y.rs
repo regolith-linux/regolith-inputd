@@ -6,7 +6,7 @@ use std::env;
 use std::error::Error;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use swayipc::{CommandType, Connection as SwayConnection, Input, MAGIC};
+use swayipc::{CommandType, Connection as SwayConnection, MAGIC};
 
 /// The Typing features of Settings > Accessibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,9 +265,6 @@ impl InputHandler for A11yKeyboardHandler {
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply_features(&FEATURES)
-    }
-    fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>> {
-        Ok(())
     }
 }
 
