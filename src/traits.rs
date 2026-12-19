@@ -3,8 +3,8 @@ use gio::{traits::SettingsExt, Settings};
 use log::{error, info};
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use swayipc::{ClickMethod, Connection as SwayConnection, EnabledOrDisabled, Input, SendEvents};
@@ -49,6 +49,9 @@ pub trait InputHandler {
     fn sway_connection(&mut self) -> &mut SwayConnection;
     fn apply_changes(&mut self, _: &str) -> Result<(), Box<dyn Error>>;
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>>;
+    // Every handler implements it, but nothing calls it yet:
+    // sync_gsettings_sync re-applies the settings instead.
+    #[allow(dead_code)]
     fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>>;
 
     /// Configure a device sway has just reported as added (its GET_INPUTS
@@ -59,55 +62,43 @@ pub trait InputHandler {
     }
 
     fn apply_changes_sync(&mut self, key: &str) -> Result<(), Box<dyn Error>> {
-        unsafe {
-            ALLOW_SWAYINPUT_APPLY.store(false, Ordering::Relaxed);
-        }
+        ALLOW_SWAYINPUT_APPLY.store(false, Ordering::Relaxed);
         let result = self.apply_changes(key);
 
         thread::sleep(Duration::from_millis(100));
 
-        unsafe {
-            let allow = ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) && true;
-            ALLOW_SWAYINPUT_APPLY.store(allow, Ordering::Relaxed);
-        }
+        let allow = ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed);
+        ALLOW_SWAYINPUT_APPLY.store(allow, Ordering::Relaxed);
         result
     }
 
     fn apply_all_sync(&mut self) -> Result<(), Box<dyn Error>> {
-        unsafe {
-            if !ALLOW_GSETTINGS_APPLY.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            ALLOW_SWAYINPUT_APPLY.store(false, Ordering::Relaxed);
+        if !ALLOW_GSETTINGS_APPLY.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        ALLOW_SWAYINPUT_APPLY.store(false, Ordering::Relaxed);
 
         let result = self.apply_all();
 
         thread::sleep(Duration::from_millis(100));
 
-        unsafe {
-            let allow = ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) && true;
-            ALLOW_SWAYINPUT_APPLY.store(allow, Ordering::Relaxed);
-        }
+        let allow = ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed);
+        ALLOW_SWAYINPUT_APPLY.store(allow, Ordering::Relaxed);
         result
     }
 
     fn sync_gsettings_sync(&mut self, _: &Input) -> Result<(), Box<dyn Error>> {
-        unsafe {
-            if !ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            ALLOW_GSETTINGS_APPLY.store(false, Ordering::Relaxed);
+        if !ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        ALLOW_GSETTINGS_APPLY.store(false, Ordering::Relaxed);
 
         let result = self.apply_all();
 
         thread::sleep(Duration::from_millis(100));
 
-        unsafe {
-            let allow = ALLOW_GSETTINGS_APPLY.load(Ordering::Relaxed) && true;
-            ALLOW_GSETTINGS_APPLY.store(allow, Ordering::Relaxed);
-        }
+        let allow = ALLOW_GSETTINGS_APPLY.load(Ordering::Relaxed);
+        ALLOW_GSETTINGS_APPLY.store(allow, Ordering::Relaxed);
         result
     }
 
@@ -140,7 +131,7 @@ pub trait PointerMethods: InputHandler {
         let has_key = self
             .settings()
             .settings_schema()
-            .map_or(false, |schema| schema.has_key("accel-profile"));
+            .is_some_and(|schema| schema.has_key("accel-profile"));
         if !has_key {
             return Ok(());
         }
@@ -166,6 +157,8 @@ pub trait PointerMethods: InputHandler {
         self.sway_connection().run_command(cmd)?;
         Ok(())
     }
+    // Only reached through the unused sync_gsettings.
+    #[allow(dead_code)]
     fn sync_pointer_gsettings(&self, input: &Input) -> Result<(), Box<dyn Error>> {
         if input.libinput.is_none() {
             return Ok(());

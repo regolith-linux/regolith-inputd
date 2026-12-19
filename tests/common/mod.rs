@@ -20,9 +20,14 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_BAR_CONFIG: u32 = 6;
+const GET_CONFIG: u32 = 9;
 const SEND_TICK: u32 = 10;
+const GET_BINDING_STATE: u32 = 12;
 const GET_INPUTS: u32 = 100;
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
+const MODE_EVENT: u32 = 0x8000_0002;
 const WINDOW_EVENT: u32 = 0x8000_0003;
 const TICK_EVENT: u32 = 0x8000_0007;
 const INPUT_EVENT: u32 = 0x8000_0015;
@@ -62,12 +67,24 @@ pub struct FakeSway {
 struct State {
     inputs: Value,
     outputs: Value,
+    /// The text of the configuration file, as `get_config` reports it.
+    config: String,
+    /// The binding mode sway is in.
+    mode: String,
     /// Subscribed clients, with the events they subscribed to.
     subscribers: Vec<(UnixStream, Vec<String>)>,
     /// How many times a client asked for the tree.
     tree_requests: usize,
     /// How many times a client asked for the outputs.
     output_requests: usize,
+    /// The bars' ids and fonts as the configuration sets them, and as they
+    /// are now (`get_bar_config` reports them without `pango:`, as sway).
+    configured_bars: Vec<(String, String)>,
+    bars: Vec<(String, String)>,
+    /// The title font the last `font` command set, if any.
+    title_font: Option<String>,
+    /// How many times a client asked for a bar's configuration.
+    bar_config_requests: usize,
     /// The keyboards' layouts and variants as the keymap commands set them.
     xkb_layouts: Vec<String>,
     xkb_variants: Vec<String>,
@@ -223,19 +240,66 @@ impl State {
         self.apply_keymap(names);
         true
     }
+
+    /// Run the `font` and `bar <id> font` commands of a command list, as
+    /// the daemon writes them: each argument in double quotes, with `"` and
+    /// `\` escaped. sway drops a `pango:` prefix.
+    fn run_fonts(&mut self, list: &str) {
+        fn unquote(arg: &str) -> String {
+            let inner = arg
+                .strip_prefix('"')
+                .and_then(|a| a.strip_suffix('"'))
+                .unwrap_or(arg);
+            inner.replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+        fn font(arg: &str) -> String {
+            let font = unquote(arg);
+            font.strip_prefix("pango:").unwrap_or(&font).to_string()
+        }
+        for command in list.split("; ") {
+            if let Some(arg) = command.strip_prefix("font ") {
+                self.title_font = Some(font(arg));
+            } else if let Some((id, arg)) = command
+                .strip_prefix("bar ")
+                .and_then(|rest| rest.split_once(" font "))
+            {
+                let id = unquote(id);
+                if let Some(bar) = self.bars.iter_mut().find(|(bar, _)| *bar == id) {
+                    bar.1 = font(arg);
+                }
+            }
+        }
+    }
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
+    fn start(
+        socket: &Path,
+        inputs: &str,
+        outputs: &str,
+        config: &str,
+        rules: Option<&str>,
+        bars: &[(&str, &str)],
+    ) -> FakeSway {
+        let bars: Vec<(String, String)> = bars
+            .iter()
+            .map(|&(id, font)| (id.to_string(), font.to_string()))
+            .collect();
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
         let state = Arc::new(Mutex::new(State {
             inputs: serde_json::from_str(inputs).unwrap(),
             outputs: serde_json::from_str(outputs).unwrap(),
+            config: config.to_string(),
+            mode: String::from("default"),
             subscribers: Vec::new(),
             tree_requests: 0,
             output_requests: 0,
+            configured_bars: bars.clone(),
+            bars,
+            title_font: None,
+            bar_config_requests: 0,
             xkb_layouts: vec![String::from("us")],
             xkb_variants: vec![String::new()],
             rules: rules_from(rules),
@@ -288,6 +352,67 @@ impl FakeSway {
         let mut state = self.state.lock().unwrap();
         state.outputs = serde_json::from_str(outputs).unwrap();
         state.emit(OUTPUT_EVENT, "output", r#"{"change": "unspecified"}"#);
+    }
+
+    /// Load the configuration again, as `swaymsg reload` does: sway drops the
+    /// bindings added at runtime, puts the configured fonts back and
+    /// announces the reload.
+    pub fn reload(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.mode = String::from("default");
+        state.bars = state.configured_bars.clone();
+        state.title_font = None;
+        state.emit(WORKSPACE_EVENT, "workspace", r#"{"change": "reload"}"#);
+    }
+
+    /// Replace the text of the configuration file, for the next reload.
+    pub fn set_config(&self, config: &str) {
+        self.state.lock().unwrap().config = config.to_string();
+    }
+
+    /// Run a font command from another client, as `swaymsg font …` or
+    /// `swaymsg bar <id> font …` typed by the user: not recorded as the
+    /// daemon's.
+    pub fn by_hand(&self, command: &str) {
+        self.state.lock().unwrap().run_fonts(command);
+    }
+
+    /// The font `get_bar_config` reports for bar `id`.
+    pub fn bar_font(&self, id: &str) -> String {
+        let state = self.state.lock().unwrap();
+        let bar = state.bars.iter().find(|(bar, _)| bar == id);
+        bar.expect("no such bar").1.clone()
+    }
+
+    /// The title font the last `font` command set since the last load.
+    pub fn title_font(&self) -> Option<String> {
+        self.state.lock().unwrap().title_font.clone()
+    }
+
+    /// How many times a client asked for a bar's configuration (the list
+    /// of bars included).
+    pub fn bar_config_requests(&self) -> usize {
+        self.state.lock().unwrap().bar_config_requests
+    }
+
+    /// Wait until clients asked for bar configurations more than `n` times.
+    pub fn wait_for_bar_config_requests(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.bar_config_requests() <= n {
+            assert!(
+                Instant::now() < deadline,
+                "nobody asked for the bars' configuration"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Enter binding mode `mode`, as a binding with `mode <name>` does.
+    pub fn enter_mode(&self, mode: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.mode = mode.to_string();
+        let event = json!({"change": mode, "pango_markup": false}).to_string();
+        state.emit(MODE_EVENT, "mode", &event);
     }
 
     /// Switch the keyboards' layout the way the user's key binding does:
@@ -492,9 +617,12 @@ fn serve(
         let reply = match kind {
             RUN_COMMAND => {
                 recorded.lock().unwrap().push(payload.clone());
+                state.run_fonts(&payload);
                 let ok = state.run(&payload);
                 if ok {
-                    r#"[{"success": true}]"#.to_string()
+                    // One outcome for each command of the list.
+                    let outcomes = vec![json!({"success": true}); command_count(&payload)];
+                    Value::from(outcomes).to_string()
                 } else {
                     r#"[{"success": false, "error": "keymap refused"}]"#.to_string()
                 }
@@ -524,12 +652,47 @@ fn serve(
                 state.output_requests += 1;
                 state.outputs.to_string()
             }
+            GET_CONFIG => json!({ "config": state.config }).to_string(),
+            GET_BAR_CONFIG => {
+                state.bar_config_requests += 1;
+                if payload.is_empty() {
+                    let ids: Vec<&String> = state.bars.iter().map(|(id, _)| id).collect();
+                    json!(ids).to_string()
+                } else {
+                    let bar = state.bars.iter().find(|(id, _)| *id == payload);
+                    match bar {
+                        Some((id, font)) => json!({"id": id, "mode": "dock", "font": font}),
+                        None => json!({"success": false, "error": "No bar with that ID"}),
+                    }
+                    .to_string()
+                }
+            }
+            GET_BINDING_STATE => json!({ "name": state.mode }).to_string(),
             _ => "[]".to_string(),
         };
         if stream.write_all(&message(kind, &reply)).is_err() {
             return;
         }
     }
+}
+
+/// How many commands a command list holds: they are separated by `;` or
+/// `,` outside quotes.
+fn command_count(list: &str) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut count = 1;
+    for c in list.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' | '\'' if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            ';' | ',' if quote.is_none() => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// An IPC message: a reply, or an event to a subscribed client.
@@ -544,6 +707,8 @@ fn message(kind: u32, payload: &str) -> Vec<u8> {
 /// The daemon process, killed when dropped.
 pub struct Daemon {
     child: Child,
+    /// How the daemon was started, for a restart.
+    command: Command,
     dir: PathBuf,
     /// The private D-Bus daemon standing in for IBus's bus and the session
     /// bus, if any.
@@ -630,6 +795,36 @@ const FAKE_IBUS: [(&str, &str); 4] = [
     ("ibus-x11", "echo \"xim $$ $*\" >>\"$D/ibus.log\"\n"),
 ];
 
+/// The system's XKB data.
+const SYSTEM_XKB: &str = "/usr/share/X11/xkb";
+
+/// Give the test's XKB root `root` the system's XKB data, except for the
+/// rules descriptions (`rules/*.xml`): libxkbcommon reads the same
+/// `XKB_CONFIG_ROOT` as the daemon, and compiles keymaps from it, while the
+/// rules description stays the test's own, or none.
+fn link_system_xkb(root: &Path) {
+    let system = Path::new(SYSTEM_XKB);
+    let Ok(entries) = fs::read_dir(system) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name != "rules" {
+            let _ = std::os::unix::fs::symlink(entry.path(), root.join(&name));
+        }
+    }
+    let Ok(rules) = fs::read_dir(system.join("rules")) else {
+        return;
+    };
+    for entry in rules.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "xml") {
+            continue;
+        }
+        let _ = std::os::unix::fs::symlink(&path, root.join("rules").join(entry.file_name()));
+    }
+}
+
 impl Daemon {
     /// Whether the daemon process is still running.
     pub fn is_running(&mut self) -> bool {
@@ -655,7 +850,16 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, Rules::default())
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            outputs,
+            "",
+            None,
+            None,
+            Rules::default(),
+        )
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
@@ -667,6 +871,7 @@ impl Daemon {
             keyfile,
             INPUTS,
             OUTPUTS,
+            "",
             Some(ibus),
             None,
             Rules::default(),
@@ -686,7 +891,7 @@ impl Daemon {
             daemon: Some(xkb_rules),
             sway: Some(xkb_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, Some(bus), rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, Some(bus), rules)
     }
 
     /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
@@ -703,14 +908,83 @@ impl Daemon {
             daemon: None,
             sway: Some(sway_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, None, rules)
+        Daemon::spawn(name, keyfile, inputs, OUTPUTS, "", None, None, rules)
     }
 
+    /// Like `start_with_inputs`, with sway reporting `config` as the text
+    /// of its configuration file.
+    pub fn start_with_config(
+        name: &str,
+        keyfile: &str,
+        inputs: &str,
+        config: &str,
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            config,
+            None,
+            None,
+            Rules::default(),
+        )
+    }
+
+    /// Like `start_with_config`, with sway reporting `bars` (id and font
+    /// without `pango:`) as its bars and their configured fonts.
+    pub fn start_with_bars(
+        name: &str,
+        keyfile: &str,
+        config: &str,
+        bars: &[(&str, &str)],
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn_with_bars(
+            name,
+            keyfile,
+            INPUTS,
+            OUTPUTS,
+            config,
+            bars,
+            None,
+            None,
+            Rules::default(),
+        )
+    }
+
+    // One argument per way a test can set the daemon up.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         keyfile: &str,
         inputs: &str,
         outputs: &str,
+        config: &str,
+        ibus: Option<Ibus>,
+        session_bus: Option<&SessionBus>,
+        rules: Rules,
+    ) -> (FakeSway, Daemon) {
+        Daemon::spawn_with_bars(
+            name,
+            keyfile,
+            inputs,
+            outputs,
+            config,
+            &[],
+            ibus,
+            session_bus,
+            rules,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_bars(
+        name: &str,
+        keyfile: &str,
+        inputs: &str,
+        outputs: &str,
+        config: &str,
+        bars: &[(&str, &str)],
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         rules: Rules,
@@ -725,6 +999,7 @@ impl Daemon {
         if let Some(xml) = rules.daemon {
             fs::write(rules_dir.join("evdev.xml"), xml).unwrap();
         }
+        link_system_xkb(&dir.join("xkb"));
         // Without a bus of their own, daemons get one that doesn't exist, so
         // tests run from a desktop session leave its bus names alone. With
         // stand-in IBus programs, their private bus is the session bus.
@@ -734,10 +1009,20 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
+        let sway = FakeSway::start(&socket, inputs, outputs, config, rules.sway, bars);
+        // The runtime directory is the test's own, and programs a test
+        // installs in its `bin` come first.
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let mut path = vec![dir.join("bin")];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("PATH", std::env::join_paths(path).unwrap())
             .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
             .env("HOME", &dir)
             .env("XKB_CONFIG_ROOT", dir.join("xkb"))
@@ -764,12 +1049,34 @@ impl Daemon {
         let child = command.spawn().unwrap();
         let daemon = Daemon {
             child,
+            command,
             dir,
             bus,
             trawl_calls,
             wayland_display: test_display(name),
         };
         (sway, daemon)
+    }
+
+    /// Stop the daemon, as a crash does.
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Start the stopped daemon again with the same environment, as systemd
+    /// does when it fails within the same sway session.
+    pub fn start_again(&mut self) {
+        self.child = self.command.spawn().unwrap();
+    }
+
+    /// Write `keyfile` over the user's GSettings, as a raw write that
+    /// bypasses GSettings' checks does.
+    pub fn write_settings(&self, keyfile: &str) {
+        let keyfile_path = self.dir.join("config/glib-2.0/settings/keyfile");
+        let temporary = keyfile_path.with_extension("new");
+        fs::write(&temporary, keyfile).unwrap();
+        fs::rename(temporary, keyfile_path).unwrap();
     }
 
     /// The resources the daemon asked trawld for, in order.

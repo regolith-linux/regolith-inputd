@@ -4,17 +4,20 @@ mod ibus_engines;
 mod input_method;
 mod input_sources;
 mod keyboard;
+pub mod layout_bindings;
 mod mouse;
 mod quoting;
 mod shell;
 mod shortcuts;
 pub mod source_switching;
 mod sources_service;
+pub mod text_scaling;
 mod touchpad;
 mod touchscreen;
 mod trackball;
 mod traits;
 mod utils;
+pub mod wm_config;
 /// Public for the integration tests' stand-in sway, which names keymaps
 /// from the same rules descriptions.
 #[doc(hidden)]
@@ -43,8 +46,8 @@ use trackball::TrackballHandler;
 use traits::InputHandler;
 use utils::SwayEvent;
 
-static mut ALLOW_SWAYINPUT_APPLY: AtomicBool = AtomicBool::new(true);
-static mut ALLOW_GSETTINGS_APPLY: AtomicBool = AtomicBool::new(true);
+static ALLOW_SWAYINPUT_APPLY: AtomicBool = AtomicBool::new(true);
+static ALLOW_GSETTINGS_APPLY: AtomicBool = AtomicBool::new(true);
 
 // Type Aliases
 type SharedRef<T> = Arc<Mutex<T>>;
@@ -161,7 +164,7 @@ impl SettingsManager {
                     if change == "added" {
                         Self::device_added(&handlers_sref, touchscreens.as_deref(), &input);
                     }
-                    if !unsafe { ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) } {
+                    if !ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed) {
                         continue;
                     }
                     // swayipc's typed `Input` requires vendor/product ids.
@@ -186,22 +189,20 @@ impl SettingsManager {
                     match serde_json::from_str::<SwayReloadTick>(&payload) {
                         Ok(SwayReloadTick {
                             status: ReloadPending,
-                        }) => unsafe {
+                        }) => {
                             ALLOW_SWAYINPUT_APPLY.store(false, Ordering::Relaxed);
                             info!(
                                 "Recieved tick, allow_sync = {}",
                                 ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed)
                             );
-                        },
+                        }
                         Ok(SwayReloadTick { status: ReloadDone }) => {
                             thread::sleep(Duration::from_millis(100));
-                            unsafe {
-                                ALLOW_SWAYINPUT_APPLY.store(true, Ordering::Relaxed);
-                                info!(
-                                    "Recieved tick, allow_sync = {}",
-                                    ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed)
-                                );
-                            }
+                            ALLOW_SWAYINPUT_APPLY.store(true, Ordering::Relaxed);
+                            info!(
+                                "Recieved tick, allow_sync = {}",
+                                ALLOW_SWAYINPUT_APPLY.load(Ordering::Relaxed)
+                            );
                             info!("Sway reload done - Reapplying configurations from gsettings");
                             let mut handlers_lock = handlers_sref
                                 .lock()
