@@ -1,12 +1,16 @@
 use crate::quoting::input_device;
-use crate::traits::{InputHandler, PointerMethods, PrimitiveToSwayType, SwayTypeToPrimitive};
+use crate::traits::{
+    set_enabled_if_changed, set_if_changed, InputHandler, PointerMethods, PrimitiveToSwayType,
+    SwayTypeToPrimitive,
+};
 use crate::utils;
-use gio::{prelude::SettingsExtManual, traits::SettingsExt, Settings};
+use gio::{prelude::SettingsExtManual, Settings};
 use log::info;
 
+use crate::ipc::Connection as SwayConnection;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
-use swayipc::{Connection as SwayConnection, Input};
 
 pub struct TouchpadHandler {
     settings: Settings,
@@ -224,7 +228,7 @@ impl InputHandler for TouchpadHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
@@ -242,37 +246,63 @@ impl InputHandler for TouchpadHandler {
         self.apply_click_method()?;
         Ok(())
     }
-    fn sync_gsettings(&mut self, input: &Input) -> Result<(), Box<dyn Error>> {
-        self.sync_pointer_gsettings(input)?;
-        if input.libinput.is_none() {
-            return Ok(());
+    fn sway_input_type(&self) -> Option<&str> {
+        Some(self.pointer_type())
+    }
+    fn mirrored_key(&self, setting: &str) -> Option<&'static str> {
+        match setting {
+            "send_events" => Some("send-events"),
+            "tap" => Some("tap-to-click"),
+            "tap_drag" => Some("tap-and-drag"),
+            "tap_drag_lock" => Some("tap-and-drag-lock"),
+            _ => self.pointer_mirrored_key(setting),
         }
-        let libinput = input.libinput.as_ref().unwrap();
-        if let Some(enabled) = libinput.send_events.as_ref() {
-            self.settings()
-                .set_string("send-events", enabled.to_primitive())?;
+    }
+    fn sync_gsettings(&self, setting: &str, value: &Value) -> Result<(), Box<dyn Error>> {
+        let settings = self.settings();
+        match setting {
+            "send_events" => match value.as_str().and_then(gnome_send_events) {
+                Some(send_events) => {
+                    set_if_changed(settings, "send-events", send_events.to_string())
+                }
+                None => Ok(()),
+            },
+            "tap" => set_enabled_if_changed(settings, "tap-to-click", value),
+            "tap_drag" => set_enabled_if_changed(settings, "tap-and-drag", value),
+            "tap_drag_lock" => set_enabled_if_changed(settings, "tap-and-drag-lock", value),
+            _ => self.sync_pointer_gsettings(setting, value),
         }
-        if let Some(tap) = &libinput.tap {
-            self.settings()
-                .set_boolean("tap-to-click", tap.to_primitive())?;
-        }
-        if let Some(drag) = &libinput.tap_drag {
-            self.settings()
-                .set_boolean("tap-and-drag", drag.to_primitive())?;
-        }
-        if let Some(drag_lock) = &libinput.tap_drag_lock {
-            self.settings()
-                .set_boolean("tap-and-drag-lock", drag_lock.to_primitive())?;
-        }
-        Ok(())
     }
 }
+
+/// GNOME's `send-events` for sway's `send_events`. sway spells it
+/// disabled_on_external_mouse, GNOME disabled-on-external-mouse.
+fn gnome_send_events(sway_value: &str) -> Option<&'static str> {
+    match sway_value {
+        "enabled" => Some("enabled"),
+        "disabled" => Some("disabled"),
+        "disabled_on_external_mouse" => Some("disabled-on-external-mouse"),
+        _ => None,
+    }
+}
+
 unsafe impl Send for TouchpadHandler {}
 unsafe impl Sync for TouchpadHandler {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sway_send_events_map_to_gnome() {
+        assert_eq!(gnome_send_events("enabled"), Some("enabled"));
+        assert_eq!(gnome_send_events("disabled"), Some("disabled"));
+        assert_eq!(
+            gnome_send_events("disabled_on_external_mouse"),
+            Some("disabled-on-external-mouse")
+        );
+        assert_eq!(gnome_send_events("something_new"), None);
+    }
 
     #[test]
     fn gnome_click_methods_map_to_sway() {

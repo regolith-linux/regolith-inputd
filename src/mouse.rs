@@ -1,11 +1,13 @@
+use crate::ipc::Connection as SwayConnection;
 use crate::quoting::input_device;
-use crate::traits::{InputHandler, PointerMethods, PrimitiveToSwayType, SwayTypeToPrimitive};
+use crate::traits::{
+    set_enabled_if_changed, InputHandler, PointerMethods, PrimitiveToSwayType, SwayTypeToPrimitive,
+};
 use crate::utils;
 use gio::{prelude::SettingsExtManual, traits::SettingsExt, Settings};
 use log::info;
 use serde_json::Value;
 use std::error::Error;
-use swayipc::{Connection as SwayConnection, Input};
 pub struct MouseHandler {
     settings: Settings,
     sway_connection: SwayConnection,
@@ -131,7 +133,7 @@ impl InputHandler for MouseHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
@@ -147,23 +149,23 @@ impl InputHandler for MouseHandler {
             return Ok(());
         };
         let commands = middle_emulation_commands(std::slice::from_ref(device), enabled);
-        // The event thread runs this; a connection of its own keeps it apart
-        // from commands a settings change may be sending at the same time.
-        utils::run_commands(&commands)?;
+        utils::run_command_list(self.sway_connection(), &commands)?;
         Ok(())
     }
-    fn sync_gsettings(&mut self, input: &Input) -> Result<(), Box<dyn Error>> {
-        info!("Syncronizing mouse input state of sway with gsettings...");
-        self.sync_pointer_gsettings(input)?;
-        if input.libinput.is_none() {
-            return Ok(());
+    fn sway_input_type(&self) -> Option<&str> {
+        Some(self.pointer_type())
+    }
+    fn mirrored_key(&self, setting: &str) -> Option<&'static str> {
+        match setting {
+            "left_handed" => Some("left-handed"),
+            _ => self.pointer_mirrored_key(setting),
         }
-        let libinput = input.libinput.as_ref().unwrap();
-        if let Some(left_handed) = libinput.left_handed.as_ref() {
-            self.settings()
-                .set_boolean("left-handed", left_handed.to_primitive())?;
+    }
+    fn sync_gsettings(&self, setting: &str, value: &Value) -> Result<(), Box<dyn Error>> {
+        match setting {
+            "left_handed" => set_enabled_if_changed(self.settings(), "left-handed", value),
+            _ => self.sync_pointer_gsettings(setting, value),
         }
-        Ok(())
     }
 }
 

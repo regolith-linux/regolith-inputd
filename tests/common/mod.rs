@@ -20,9 +20,12 @@ const RUN_COMMAND: u32 = 0;
 const SUBSCRIBE: u32 = 2;
 const GET_OUTPUTS: u32 = 3;
 const GET_TREE: u32 = 4;
+const GET_VERSION: u32 = 7;
 const SEND_TICK: u32 = 10;
 const GET_INPUTS: u32 = 100;
+const RUN_COMMAND_WITH_ID: u32 = 200;
 const OUTPUT_EVENT: u32 = 0x8000_0001;
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const WINDOW_EVENT: u32 = 0x8000_0003;
 const TICK_EVENT: u32 = 0x8000_0007;
 const INPUT_EVENT: u32 = 0x8000_0015;
@@ -48,11 +51,20 @@ const OUTPUTS: &str = r#"[{"name": "eDP-1", "active": true, "power": true}]"#;
 
 /// A minimal sway IPC server that records every command it is asked to run.
 ///
-/// It keeps the keyboards' layouts as sway does: `xkb_layout`,
+/// It keeps the devices' libinput settings as sway does: `input` commands
+/// change them, and each device a command changes is reported to the
+/// subscribed clients in a "libinput_config" input event.
+///
+/// It also keeps the keyboards' layouts as sway does: `xkb_layout`,
 /// `xkb_variant` and `xkb_options` commands compile a new keymap, which
 /// starts on the first layout, and `xkb_switch_layout` switches layouts.
 /// Each change is sent to the subscribed clients as an input event, and
 /// `send_tick` requests come back as tick events.
+///
+/// With [`Ipc::RequestIds`] it is Regolith's sway: it runs
+/// RUN_COMMAND_WITH_ID messages and puts their request id on the input
+/// events they cause. With [`Ipc::Plain`] it has no request ids, like
+/// upstream sway.
 pub struct FakeSway {
     commands: Arc<Mutex<Vec<String>>>,
     subscribed: Arc<Mutex<bool>>,
@@ -81,7 +93,51 @@ struct State {
     /// many of them came before the source switcher's latest fence tick.
     keymap_changes: u64,
     fenced_changes: u64,
+    /// Whether this sway has request ids, and how many commands came with
+    /// one.
+    ipc: Ipc,
+    request_ids_seen: usize,
+    /// The mirroring owner's ticks marking its own changes, so far.
+    own_changes_begun: usize,
+    own_changes_ended: usize,
+    /// The request id of the command being run, if it has one.
+    request_id: Option<String>,
+    /// Whether the mirroring fences the daemon sends are held back, and the
+    /// tick events held so far.
+    hold_fences: bool,
+    held_fences: Vec<String>,
+    /// Daemon commands to fail, the first `times` times they come.
+    faults: Vec<Fault>,
+    /// User commands to run just before a daemon command starting with
+    /// the given prefix, as if the user ran them that moment.
+    interjections: Vec<(String, String)>,
 }
+
+/// Whether the stand-in sway has Regolith's request ids
+/// (60-ipc-request-id).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ipc {
+    RequestIds,
+    Plain,
+}
+
+/// How a daemon command fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaultKind {
+    /// The connection breaks before sway replies.
+    Disconnect,
+    /// sway replies that the command failed.
+    Refuse,
+}
+
+struct Fault {
+    prefix: String,
+    kind: FaultKind,
+    times: usize,
+}
+
+/// The payload prefix of the mirroring owner's ticks.
+const MIRROR_TICK: &str = "regolith-inputd:mirror:";
 
 /// The payload prefix of the source switcher's fence ticks.
 const SWITCHER_FENCE: &str = "regolith-inputd:sources:";
@@ -104,6 +160,26 @@ fn rules_from(xml: Option<&str>) -> XkbRules {
     }
 }
 
+/// The libinput setting, as GET_INPUTS names it, that a sway `input`
+/// subcommand sets.
+fn libinput_setting(subcommand: &str) -> Option<&'static str> {
+    Some(match subcommand {
+        "pointer_accel" => "accel_speed",
+        "accel_profile" => "accel_profile",
+        "natural_scroll" => "natural_scroll",
+        "left_handed" => "left_handed",
+        "tap" => "tap",
+        "drag" => "tap_drag",
+        "drag_lock" => "tap_drag_lock",
+        "dwt" => "dwt",
+        "middle_emulation" => "middle_emulation",
+        "events" => "send_events",
+        "scroll_method" => "scroll_method",
+        "click_method" => "click_method",
+        _ => return None,
+    })
+}
+
 impl State {
     /// Send an event to the clients subscribed to `name`.
     fn emit(&mut self, kind: u32, name: &str, payload: &str) {
@@ -121,6 +197,65 @@ impl State {
             .filter(|i| i["type"] == "keyboard")
     }
 
+    /// Send an input event, with the request id of the command being run
+    /// if it has one, as Regolith's sway does.
+    fn input_event(&mut self, change: &str, input: &Value) {
+        let mut event = json!({"change": change, "input": input});
+        if let Some(request_id) = &self.request_id {
+            event["request_id"] = json!(request_id);
+        }
+        self.emit(INPUT_EVENT, "input", &event.to_string());
+    }
+
+    /// The fault planned for daemon command `cmd`, if any.
+    fn fault_for(&mut self, cmd: &str) -> Option<FaultKind> {
+        let fault = self
+            .faults
+            .iter_mut()
+            .find(|f| f.times > 0 && cmd.starts_with(&f.prefix))?;
+        fault.times -= 1;
+        Some(fault.kind)
+    }
+
+    /// Run the libinput part of an `input` command, as sway does: set the
+    /// setting on every matching device that has it, and report the devices
+    /// it changed. Like sway, a device lists only the settings it supports.
+    fn run_libinput(&mut self, cmd: &str) {
+        let Some(rest) = cmd.strip_prefix("input ") else {
+            return;
+        };
+        let Some((target, rest)) = rest.rsplit_once(' ').and_then(|(head, value)| {
+            let (target, subcommand) = head.rsplit_once(' ')?;
+            Some((target, (subcommand, value)))
+        }) else {
+            return;
+        };
+        let (subcommand, value) = rest;
+        let Some(setting) = libinput_setting(subcommand) else {
+            return;
+        };
+        let value = match setting {
+            // sway keeps the speed as a float.
+            "accel_speed" => json!(value.parse::<f32>().unwrap() as f64),
+            _ => json!(value),
+        };
+        let mut changed = Vec::new();
+        for input in self.inputs.as_array_mut().unwrap() {
+            let matches = match target.strip_prefix("type:") {
+                Some(input_type) => input["type"] == input_type,
+                None => input["identifier"] == target.trim_matches('"'),
+            };
+            let libinput = &mut input["libinput"];
+            if matches && libinput.get(setting).is_some() && libinput[setting] != value {
+                libinput[setting] = value.clone();
+                changed.push(input.clone());
+            }
+        }
+        for input in changed {
+            self.input_event("libinput_config", &input);
+        }
+    }
+
     /// Put every keyboard with more than `index` layouts on `index`.
     fn switch_layout(&mut self, index: usize) {
         let mut changed = Vec::new();
@@ -133,8 +268,7 @@ impl State {
             }
         }
         for kbd in changed {
-            let event = json!({"change": "xkb_layout", "input": kbd}).to_string();
-            self.emit(INPUT_EVENT, "input", &event);
+            self.input_event("xkb_layout", &kbd);
         }
     }
 
@@ -170,14 +304,14 @@ impl State {
         }
         self.keymap_changes += 1;
         for kbd in changed {
-            let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
-            self.emit(INPUT_EVENT, "input", &event);
+            self.input_event("xkb_keymap", &kbd);
         }
     }
 
-    /// Run the keyboard part of a sway command; false when sway would
-    /// refuse it.
+    /// Run a sway command: its libinput part, and its keyboard part; false
+    /// when sway would refuse it.
     fn run(&mut self, cmd: &str) -> bool {
+        self.run_libinput(cmd);
         let Some(arg) = cmd.strip_prefix("input type:keyboard ") else {
             return true;
         };
@@ -226,7 +360,13 @@ impl State {
 }
 
 impl FakeSway {
-    fn start(socket: &Path, inputs: &str, outputs: &str, rules: Option<&str>) -> FakeSway {
+    fn start(
+        socket: &Path,
+        inputs: &str,
+        outputs: &str,
+        rules: Option<&str>,
+        ipc: Ipc,
+    ) -> FakeSway {
         let listener = UnixListener::bind(socket).unwrap();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let subscribed = Arc::new(Mutex::new(false));
@@ -241,6 +381,15 @@ impl FakeSway {
             rules: rules_from(rules),
             keymap_changes: 0,
             fenced_changes: 0,
+            ipc,
+            request_ids_seen: 0,
+            own_changes_begun: 0,
+            own_changes_ended: 0,
+            request_id: None,
+            hold_fences: false,
+            held_fences: Vec::new(),
+            faults: Vec::new(),
+            interjections: Vec::new(),
         }));
         let (recorded, flag, shared) = (commands.clone(), subscribed.clone(), state.clone());
         thread::spawn(move || {
@@ -274,8 +423,7 @@ impl FakeSway {
             }
             state.keymap_changes += 1;
             for kbd in changed {
-                let event = json!({"change": "xkb_keymap", "input": kbd}).to_string();
-                state.emit(INPUT_EVENT, "input", &event);
+                state.input_event("xkb_keymap", &kbd);
             }
         }
         state.emit(TICK_EVENT, "tick", &event);
@@ -288,6 +436,164 @@ impl FakeSway {
         let mut state = self.state.lock().unwrap();
         state.outputs = serde_json::from_str(outputs).unwrap();
         state.emit(OUTPUT_EVENT, "output", r#"{"change": "unspecified"}"#);
+    }
+
+    /// Send the workspace "reload" event sway sends once it has loaded its
+    /// configuration again.
+    pub fn send_workspace_reload(&self) {
+        let event = json!({"change": "reload", "current": null, "old": null}).to_string();
+        let mut state = self.state.lock().unwrap();
+        state.emit(WORKSPACE_EVENT, "workspace", &event);
+    }
+
+    /// Run an `input` command the way the user does with swaymsg: in sway,
+    /// not from the daemon.
+    pub fn user_command(&self, cmd: &str) {
+        self.state.lock().unwrap().run(cmd);
+    }
+
+    /// Run a command list the way the user does with swaymsg: sway runs
+    /// the commands one after the other, before reading anything else.
+    pub fn user_command_list(&self, cmds: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        for cmd in cmds {
+            state.run(cmd);
+        }
+    }
+
+    /// Close every subscribed client's connection, as when sway goes away.
+    pub fn drop_subscribers(&self) {
+        let mut state = self.state.lock().unwrap();
+        for (stream, _) in state.subscribers.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Reload as sway does: reset the devices with `resets`, then send the
+    /// workspace "reload" event, all before reading anything from a client.
+    pub fn reload(&self, resets: &[&str]) {
+        let mut state = self.state.lock().unwrap();
+        for reset in resets {
+            state.run(reset);
+        }
+        let event = json!({"change": "reload", "current": null, "old": null}).to_string();
+        state.emit(WORKSPACE_EVENT, "workspace", &event);
+    }
+
+    /// Hold back the mirroring fences the daemon sends from now on, so that
+    /// the changes before them stay unhandled until [`FakeSway::release_fences`].
+    pub fn hold_fences(&self) {
+        self.state.lock().unwrap().hold_fences = true;
+    }
+
+    /// Wait until the daemon has sent `n` fences that are held back.
+    pub fn wait_for_held_fences(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.state.lock().unwrap().held_fences.len() < n {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon sent no fence; sway got {:?}",
+                self.commands()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Send the fences held back, and stop holding them.
+    pub fn release_fences(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.hold_fences = false;
+        for event in std::mem::take(&mut state.held_fences) {
+            state.emit(TICK_EVENT, "tick", &event);
+        }
+    }
+
+    /// On a sway without request ids, wait until the daemon has marked the
+    /// end of every change of its own it began: a user change made after
+    /// that is never taken for the daemon's.
+    pub fn wait_for_own_changes_done(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = self.state.lock().unwrap();
+            if state.own_changes_begun == state.own_changes_ended {
+                return;
+            }
+            drop(state);
+            assert!(
+                Instant::now() < deadline,
+                "the daemon's own changes never ended"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Device `identifier` as sway reports it now.
+    pub fn device(&self, identifier: &str) -> Value {
+        let state = self.state.lock().unwrap();
+        let inputs = state.inputs.as_array().unwrap();
+        inputs
+            .iter()
+            .find(|i| i["identifier"] == identifier)
+            .unwrap()
+            .clone()
+    }
+
+    /// How many commands came with a request id.
+    pub fn request_ids_seen(&self) -> usize {
+        self.state.lock().unwrap().request_ids_seen
+    }
+
+    /// Fail the daemon's next `times` commands that start with `prefix`.
+    pub fn fail_daemon_command(&self, prefix: &str, kind: FaultKind, times: usize) {
+        self.state.lock().unwrap().faults.push(Fault {
+            prefix: prefix.to_string(),
+            kind,
+            times,
+        });
+    }
+
+    /// Run `user_cmd` as the user, just before sway runs the daemon's next
+    /// command that starts with `prefix`.
+    pub fn interject(&self, prefix: &str, user_cmd: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .interjections
+            .push((prefix.to_string(), user_cmd.to_string()));
+    }
+
+    /// Send an input event about `input`, as sway does for a device that is
+    /// added or removed (`change` "added", "removed") or was configured
+    /// ("libinput_config"). The devices sway reports don't change.
+    pub fn send_input_event(&self, change: &str, input: Value) {
+        self.state.lock().unwrap().input_event(change, &input);
+    }
+
+    /// Plug in a device, as GET_INPUTS reports it.
+    pub fn add_device(&self, input: Value) {
+        let mut state = self.state.lock().unwrap();
+        state.inputs.as_array_mut().unwrap().push(input.clone());
+        state.input_event("added", &input);
+    }
+
+    /// Unplug the device `identifier`.
+    pub fn remove_device(&self, identifier: &str) {
+        let mut state = self.state.lock().unwrap();
+        let inputs = state.inputs.as_array_mut().unwrap();
+        let index = inputs
+            .iter()
+            .position(|i| i["identifier"] == identifier)
+            .unwrap();
+        let input = inputs.remove(index);
+        state.input_event("removed", &input);
+    }
+
+    /// The libinput `setting` of device `identifier`, as sway reports it.
+    pub fn libinput(&self, identifier: &str, setting: &str) -> Value {
+        let state = self.state.lock().unwrap();
+        let inputs = state.inputs.as_array().unwrap();
+        let input = inputs.iter().find(|i| i["identifier"] == identifier);
+        input.unwrap()["libinput"][setting].clone()
     }
 
     /// Switch the keyboards' layout the way the user's key binding does:
@@ -453,8 +759,9 @@ impl FakeSway {
         None
     }
 
-    /// Wait until the daemon has applied its settings at startup: it
-    /// subscribes to sway's input events only after that.
+    /// Wait until the daemon has applied its settings at startup and its
+    /// mirroring owner has read sway's devices, on the connection it gets
+    /// sway's events on: changes from then on reach it as events.
     pub fn wait_for_startup(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !*self.subscribed.lock().unwrap() {
@@ -474,6 +781,8 @@ fn serve(
     subscribed: Arc<Mutex<bool>>,
     state: Arc<Mutex<State>>,
 ) {
+    // The events this connection subscribed to.
+    let mut subscription: Vec<String> = Vec::new();
     loop {
         let mut header = [0u8; 14];
         if stream.read_exact(&mut header).is_err() {
@@ -490,36 +799,108 @@ fn serve(
         // (which is what a fence relies on).
         let mut state = state.lock().unwrap();
         let reply = match kind {
-            RUN_COMMAND => {
-                recorded.lock().unwrap().push(payload.clone());
-                let ok = state.run(&payload);
+            RUN_COMMAND | RUN_COMMAND_WITH_ID => {
+                let (command, request_id) = if kind == RUN_COMMAND {
+                    (payload.clone(), None)
+                } else if state.ipc == Ipc::Plain {
+                    // A sway without request ids doesn't reply to a message
+                    // type it doesn't know.
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("unknown message type {kind}: {payload}"));
+                    continue;
+                } else {
+                    state.request_ids_seen += 1;
+                    let request: Value = serde_json::from_str(&payload).unwrap();
+                    let command = request["command"].as_str().unwrap().to_string();
+                    (command, request["request_id"].as_str().map(String::from))
+                };
+                recorded.lock().unwrap().push(command.clone());
+                match state.fault_for(&command) {
+                    Some(FaultKind::Disconnect) => return,
+                    Some(FaultKind::Refuse) => {
+                        let refused = r#"[{"success": false, "error": "refused"}]"#;
+                        if stream.write_all(&message(kind, refused)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+                let interjected: Vec<String> = state
+                    .interjections
+                    .iter()
+                    .filter(|(prefix, _)| command.starts_with(prefix.as_str()))
+                    .map(|(_, user)| user.clone())
+                    .collect();
+                state
+                    .interjections
+                    .retain(|(prefix, _)| !command.starts_with(prefix.as_str()));
+                for user in interjected {
+                    state.run(&user);
+                }
+                state.request_id = request_id;
+                // A command list runs each of its commands.
+                let ok = command
+                    .split("; ")
+                    .fold(true, |ok, single| state.run(single) && ok);
+                state.request_id = None;
                 if ok {
                     r#"[{"success": true}]"#.to_string()
                 } else {
                     r#"[{"success": false, "error": "keymap refused"}]"#.to_string()
                 }
             }
+            GET_VERSION => {
+                let mut version = json!({"human_readable": "1.11", "variant": "sway",
+                                         "major": 1, "minor": 11, "patch": 0});
+                if state.ipc == Ipc::RequestIds {
+                    version["extensions"] = json!(["request_id"]);
+                }
+                version.to_string()
+            }
             SUBSCRIBE => {
                 let events: Vec<String> = serde_json::from_str(&payload).unwrap();
                 if let Ok(events_stream) = stream.try_clone() {
-                    state.subscribers.push((events_stream, events));
+                    state.subscribers.push((events_stream, events.clone()));
                 }
-                *subscribed.lock().unwrap() = true;
+                subscription = events;
                 r#"{"success": true}"#.to_string()
             }
             SEND_TICK => {
                 if payload.starts_with(SWITCHER_FENCE) {
                     state.fenced_changes = state.keymap_changes;
                 }
+                if payload.starts_with(MIRROR_TICK) && payload.ends_with(":own:begin") {
+                    state.own_changes_begun += 1;
+                }
+                if payload.starts_with(MIRROR_TICK) && payload.ends_with(":own:end") {
+                    state.own_changes_ended += 1;
+                }
                 let event = json!({"first": false, "payload": payload}).to_string();
-                state.emit(TICK_EVENT, "tick", &event);
+                if state.hold_fences
+                    && payload.starts_with(MIRROR_TICK)
+                    && payload.contains(":fence:")
+                {
+                    state.held_fences.push(event);
+                } else {
+                    state.emit(TICK_EVENT, "tick", &event);
+                }
                 r#"{"success": true}"#.to_string()
             }
             GET_TREE => {
                 state.tree_requests += 1;
                 "[]".to_string()
             }
-            GET_INPUTS => state.inputs.to_string(),
+            GET_INPUTS => {
+                // The mirroring owner reads the devices on its subscribed
+                // connection once it is ready.
+                if subscription.iter().any(|e| e == "workspace") {
+                    *subscribed.lock().unwrap() = true;
+                }
+                state.inputs.to_string()
+            }
             GET_OUTPUTS => {
                 state.output_requests += 1;
                 state.outputs.to_string()
@@ -655,7 +1036,45 @@ impl Daemon {
         inputs: &str,
         outputs: &str,
     ) -> (FakeSway, Daemon) {
-        Daemon::spawn(name, keyfile, inputs, outputs, None, None, Rules::default())
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            outputs,
+            None,
+            None,
+            Rules::default(),
+            Ipc::RequestIds,
+        )
+    }
+
+    /// Like `start_with_inputs`, on a sway with or without request ids.
+    pub fn start_with_ipc(name: &str, keyfile: &str, inputs: &str, ipc: Ipc) -> (FakeSway, Daemon) {
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            None,
+            Rules::default(),
+            ipc,
+        )
+    }
+
+    /// Wait up to `timeout` for the daemon to exit; its exit status, if it
+    /// did.
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Like `start`, in a Wayland session with stand-in IBus programs in
@@ -670,6 +1089,7 @@ impl Daemon {
             Some(ibus),
             None,
             Rules::default(),
+            Ipc::RequestIds,
         )
     }
 
@@ -686,7 +1106,16 @@ impl Daemon {
             daemon: Some(xkb_rules),
             sway: Some(xkb_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, Some(bus), rules)
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            Some(bus),
+            rules,
+            Ipc::RequestIds,
+        )
     }
 
     /// Like `start_with_inputs`, with sway naming the keymaps' layouts after
@@ -703,9 +1132,19 @@ impl Daemon {
             daemon: None,
             sway: Some(sway_rules),
         };
-        Daemon::spawn(name, keyfile, inputs, OUTPUTS, None, None, rules)
+        Daemon::spawn(
+            name,
+            keyfile,
+            inputs,
+            OUTPUTS,
+            None,
+            None,
+            rules,
+            Ipc::RequestIds,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         keyfile: &str,
@@ -714,6 +1153,7 @@ impl Daemon {
         ibus: Option<Ibus>,
         session_bus: Option<&SessionBus>,
         rules: Rules,
+        ipc: Ipc,
     ) -> (FakeSway, Daemon) {
         let dir = std::env::temp_dir().join(format!("inputd-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -734,7 +1174,7 @@ impl Daemon {
         );
 
         let socket = dir.join("sway.sock");
-        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway);
+        let sway = FakeSway::start(&socket, inputs, outputs, rules.sway, ipc);
         let mut command = Command::new(env!("CARGO_BIN_EXE_regolith-inputd"));
         command
             .env("SWAYSOCK", &socket)
@@ -1135,6 +1575,61 @@ impl SessionBus {
 }
 
 impl Drop for SessionBus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    /// Wait up to five seconds for `key` to read `value`; returns what it
+    /// read last.
+    pub fn wait_for_gsetting(&self, schema: &str, key: &str, value: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = self.gsettings_get(schema, key);
+            if current == value || Instant::now() >= deadline {
+                return current;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Record every change to `schema` from now on, whoever makes it.
+    pub fn monitor(&self, schema: &str) -> GSettingsMonitor {
+        let mut child = Command::new("gsettings")
+            .args(["monitor", schema])
+            .env("GSETTINGS_BACKEND", "keyfile")
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        let (stdout, recorded) = (child.stdout.take().unwrap(), changes.clone());
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                recorded.lock().unwrap().push(line);
+            }
+        });
+        // gsettings monitor reports nothing until it watches the keyfile.
+        thread::sleep(Duration::from_millis(300));
+        GSettingsMonitor { child, changes }
+    }
+}
+
+/// The changes `gsettings monitor` reported, one line per change.
+pub struct GSettingsMonitor {
+    child: Child,
+    changes: Arc<Mutex<Vec<String>>>,
+}
+
+impl GSettingsMonitor {
+    pub fn changes(&self) -> Vec<String> {
+        self.changes.lock().unwrap().clone()
+    }
+}
+
+impl Drop for GSettingsMonitor {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

@@ -1,8 +1,8 @@
+use crate::ipc::Connection as SwayConnection;
 use crate::InputHandler;
 use gio::{prelude::SettingsExtManual, Settings};
 use log::info;
 use std::error::Error;
-use swayipc::Connection as SwayConnection;
 
 pub struct KeyboardHandler {
     settings: Settings,
@@ -47,15 +47,12 @@ impl InputHandler for KeyboardHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut swayipc::Connection {
+    fn sway_connection(&mut self) -> &mut SwayConnection {
         &mut self.sway_connection
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply_repeat_rate()?;
         self.apply_repeat_delay()?;
-        Ok(())
-    }
-    fn sync_gsettings(&mut self, _: &swayipc::Input) -> Result<(), Box<dyn Error>> {
         Ok(())
     }
 }
