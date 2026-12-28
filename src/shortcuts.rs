@@ -6,6 +6,7 @@
 //! every custom shortcut and for the built-in launcher and system keys that
 //! have a sensible command under sway.
 
+use crate::ipc::Connection as SwayConnection;
 use crate::traits::InputHandler;
 use gio::{prelude::*, Settings, SettingsSchemaSource};
 use glib::SignalHandlerId;
@@ -14,7 +15,6 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use swayipc::Connection as SwayConnection;
 
 const MEDIA_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const CUSTOM_KEYBINDING_SCHEMA: &str =
@@ -449,9 +449,6 @@ impl InputHandler for ShortcutsHandler {
     }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.refresh(true)
-    }
-    fn sync_gsettings(&mut self, _: &swayipc::Input) -> Result<(), Box<dyn Error>> {
-        Ok(())
     }
 }
 
