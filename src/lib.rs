@@ -4,6 +4,7 @@ mod ibus_engines;
 mod input_method;
 mod input_sources;
 mod keyboard;
+pub mod layout_bindings;
 mod mouse;
 mod quoting;
 mod shell;
@@ -16,6 +17,7 @@ mod touchscreen;
 mod trackball;
 mod traits;
 mod utils;
+pub mod wm_config;
 /// Public for the integration tests' stand-in sway, which names keymaps
 /// from the same rules descriptions.
 #[doc(hidden)]
