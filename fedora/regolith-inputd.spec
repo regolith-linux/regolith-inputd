@@ -14,6 +14,7 @@ BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(glib-2.0)
+BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  gsettings-desktop-schemas
 BuildRequires:  glib2
 BuildRequires:  gnome-settings-daemon
