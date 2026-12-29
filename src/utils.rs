@@ -1,4 +1,4 @@
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -168,6 +168,32 @@ pub fn decode_event((kind, payload): (u32, Vec<u8>)) -> Fallible<SwayEvent> {
         OUTPUT_EVENT => SwayEvent::Output,
         _ => return Err(SwayError::UnimplementedEvent(kind & 0x7fff_ffff, payload)),
     })
+}
+
+/// Waits for sway to reload its configuration, calling `reloaded` after each
+/// reload, however it was asked for. sway reports a reload as a workspace
+/// event whose change is `reload`. The events are read untyped: swayipc's
+/// typed workspace events require fields that not every workspace has.
+pub fn follow_sway_reloads(mut reloaded: impl FnMut()) -> Fallible<()> {
+    let mut stream: UnixStream = SwayConnection::new()?.into();
+    stream.write_all(&CommandType::Subscribe.encode_with(br#"["workspace"]"#))?;
+    let (_, reply) = receive_message(&mut stream)?;
+    let reply: serde_json::Value = serde_json::from_slice(&reply)?;
+    if reply["success"] != true {
+        return Err(SwayError::SubscriptionFailed(reply.to_string()));
+    }
+    loop {
+        let (kind, payload) = receive_message(&mut stream)?;
+        // The workspace event, 0x80000000.
+        if kind != 0x8000_0000 {
+            continue;
+        }
+        match serde_json::from_slice::<serde_json::Value>(&payload) {
+            Ok(event) if event["change"] == "reload" => reloaded(),
+            Ok(_) => (),
+            Err(e) => debug!("Invalid workspace event: {e}"),
+        }
+    }
 }
 
 pub fn retry_action<F, T, E>(action: F, max_retry: usize, duration_before_retry: Duration) -> T
