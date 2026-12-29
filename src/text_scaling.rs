@@ -1,22 +1,20 @@
+use crate::sway;
 use crate::InputHandler;
 use gio::{prelude::SettingsExtManual, Settings};
 use log::{info, warn};
 use std::error::Error;
-use swayipc::{Connection as SwayConnection, Input};
 
 /// Hands GNOME's text scaling factor (Large Text) to sway, which scales its
 /// title and bar fonts by it, as i3 and i3bar do in the X11 session through
 /// Xft.dpi.
 pub struct TextScalingHandler {
     settings: Settings,
-    sway_connection: SwayConnection,
 }
 
 impl TextScalingHandler {
     pub fn new() -> TextScalingHandler {
         TextScalingHandler {
             settings: Settings::new("org.gnome.desktop.interface"),
-            sway_connection: SwayConnection::new().unwrap(),
         }
     }
 
@@ -24,7 +22,7 @@ impl TextScalingHandler {
         let factor: f64 = self.settings().get("text-scaling-factor");
         let cmd = font_scale_command(factor);
         info!("{cmd}");
-        let outcome = self.sway_connection().run_command(&cmd)?;
+        let outcome = sway::run_command(&cmd)?;
         // A sway without the font_scale command refuses it. At 1 there is
         // nothing to scale, so only a factor that would change something is
         // worth a warning.
@@ -54,14 +52,8 @@ impl InputHandler for TextScalingHandler {
     fn settings(&self) -> &Settings {
         &self.settings
     }
-    fn sway_connection(&mut self) -> &mut SwayConnection {
-        &mut self.sway_connection
-    }
     fn apply_all(&mut self) -> Result<(), Box<dyn Error>> {
         self.apply_text_scaling()
-    }
-    fn sync_gsettings(&mut self, _: &Input) -> Result<(), Box<dyn Error>> {
-        Ok(())
     }
 }
 
