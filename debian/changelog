@@ -1,3 +1,37 @@
+regolith-inputd (0.7.0) jammy; urgency=medium
+
+  [ Carlos Fernandez Sanz ]
+  * fix(debian): suggest gnome-control-center instead of recommending it
+
+  [ Joseph Moon ]
+  * fedora: add generated Makefile with DESTDIR-aware install targets
+  * fedora: add generated RPM spec and COPR build entry point
+  * fedora: regenerate packaging for the upstream changes merged above
+
+  [ rego-port-bot ]
+  * feat: publish GNOME Flashback's input-source service in sway
+  * fix(debian): declare the packages regolith-inputd runs
+  * feat: mirror GNOME's Typing accessibility settings to sway
+  * feat: mirror the Eject shortcut from Settings to sway
+  * fix: select a repeated input source by its entry, record it once
+  * feat: apply GNOME's touchscreen, trackball and middle-click settings to sway
+  * fix: send layouts, XKB options, cursor themes and device names to sway intact
+  * feat: build sway's keymaps from the input sources as GNOME does
+  * fix: follow a switch made right after the daemon loads a keymap
+  * feat: count IBus engines whose component file names a command that prints them
+  * refactor: read IBus component XML with quick-xml
+  * fix: make a source moved to the top of the list the current one
+  * fix: keep the current source when IBus lists an engine of the first source
+  * fedora: build with Packit (PR checks, unstable on push, testing on release)
+  * feat: hand GNOME's text scaling factor to sway's title and bar fonts
+  * Do not take the panel's own children for a second panel
+
+  [ Carlos Fernandez ]
+  * fedora: regenerate packaging from debian/ at upstream master 6c28cb1
+  * fedora: regenerate packaging with the updated generator
+
+ -- Regolith Linux <regolith.linux@gmail.com>  Wed, 30 Dec 2026 08:39:22 -0800
+
 regolith-inputd (0.6.1) jammy; urgency=medium
 
   [ rego-port-bot ]
